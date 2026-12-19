@@ -111,7 +111,7 @@ public sealed class ZarrArrayMetadata
                      ?? arrayDoc.DimensionSeparator
                      ?? ".";
 
-        var codecs = CodecFactory.BuildV2CodecPipeline(arrayDoc.Compressor, byteOrder);
+        var codecs = CodecFactory.BuildV2CodecPipeline(arrayDoc.Compressor, byteOrder, dataType.ElementSize);
 
         return new ZarrArrayMetadata(
             arrayDoc.Shape,

@@ -1,4 +1,6 @@
 
+using System.Text.Json;
+
 namespace ZarrNET;
 
 /// <summary>
@@ -87,35 +89,40 @@ public static class CodecFactory
 
     private static BloscCodec BuildBloscCodecFromV3(CodecInfo info)
     {
-        var cfg = info.Configuration;
+        if (info.Configuration is not { ValueKind: JsonValueKind.Object } cfg ||
+            !cfg.TryGetProperty("shuffle", out var shuffleProp))
+            throw new InvalidDataException("Blosc configuration requires a shuffle mode.");
 
         // cname — inner compressor name
-        var cname = cfg?.TryGetProperty("cname", out var cnameProp) == true
+        var cname = cfg.TryGetProperty("cname", out var cnameProp)
             ? cnameProp.GetString() ?? "lz4"
             : "lz4";
 
         // clevel — compression level
-        var clevel = cfg?.TryGetProperty("clevel", out var clevelProp) == true
+        var clevel = cfg.TryGetProperty("clevel", out var clevelProp)
             ? clevelProp.GetInt32()
             : 5;
 
-        // shuffle — v3 spec uses string ("noshuffle", "byteshuffle", "bitshuffle")
-        // but some implementations also write integers — accept both
-        var shuffle = BloscShuffle.ByteShuffle;
-        if (cfg?.TryGetProperty("shuffle", out var shuffleProp) == true)
+        // v3 uses names. The v2 adapter and some older datasets use numeric modes.
+        var shuffle = shuffleProp.ValueKind switch
         {
-            shuffle = shuffleProp.ValueKind == System.Text.Json.JsonValueKind.Number
-                ? (BloscShuffle)shuffleProp.GetInt32()
-                : ParseShuffleString(shuffleProp.GetString());
+            JsonValueKind.String => ParseShuffleString(shuffleProp.GetString()),
+            JsonValueKind.Number when shuffleProp.TryGetInt32(out int mode) && mode is >= 0 and <= 2
+                => (BloscShuffle)mode,
+            _ => throw new InvalidDataException("Invalid Blosc shuffle mode.")
+        };
+
+        if (!cfg.TryGetProperty("typesize", out var typesizeProp) ||
+            typesizeProp.ValueKind != JsonValueKind.Number ||
+            !typesizeProp.TryGetInt32(out int typesize) || typesize is < 1 or > 255)
+        {
+            if (shuffle != BloscShuffle.None)
+                throw new InvalidDataException("Blosc shuffling requires a typesize from 1 to 255.");
+            typesize = 1;
         }
 
-        // typesize — element size for shuffle; 0 or absent means 1 (no-op for shuffle)
-        var typesize = cfg?.TryGetProperty("typesize", out var typesizeProp) == true
-            ? typesizeProp.GetInt32()
-            : 1;
-
         // blocksize — 0 means auto
-        var blocksize = cfg?.TryGetProperty("blocksize", out var blocksizeProp) == true
+        var blocksize = cfg.TryGetProperty("blocksize", out var blocksizeProp)
             ? blocksizeProp.GetInt32()
             : 0;
 
@@ -225,7 +232,8 @@ public static class CodecFactory
     /// </summary>
     internal static CodecInfo[] BuildV2CodecPipeline(
         ZarrV2CompressorDocument?           compressor,
-        ByteOrder  byteOrder)
+        ByteOrder  byteOrder,
+        int        elementSize)
     {
         var bytesCodec = new CodecInfo(
             "bytes",
@@ -249,7 +257,7 @@ public static class CodecFactory
                            System.Text.Json.JsonSerializer.SerializeToElement(
                                new { level = compressor.Level ?? 3 })),
 
-            "blosc" => BuildBloscCodecInfoFromV2(compressor),
+            "blosc" => BuildBloscCodecInfoFromV2(compressor, elementSize),
 
             _       => throw new NotSupportedException(
                            $"Unknown or unsupported v2 compressor: '{compressor.Id}'")
@@ -258,16 +266,19 @@ public static class CodecFactory
         return new[] { bytesCodec, compressionCodec };
     }
 
-    private static CodecInfo BuildBloscCodecInfoFromV2(ZarrV2CompressorDocument compressor)
+    private static CodecInfo BuildBloscCodecInfoFromV2(ZarrV2CompressorDocument compressor, int elementSize)
     {
-        // v2 blosc config fields: cname, clevel, shuffle (int), blocksize
-        // Map to a v3-style configuration element that BuildBloscCodecFromV3 can parse
+        // numcodecs AUTOSHUFFLE (-1) is specific to v2 and depends on the dtype.
+        var shuffle = compressor.Shuffle ?? 1;
+        if (shuffle == -1)
+            shuffle = elementSize == 1 ? (int)BloscShuffle.BitShuffle : (int)BloscShuffle.ByteShuffle;
+
         var config = new
         {
             cname     = compressor.Cname     ?? "lz4",
             clevel    = compressor.Clevel    ?? 5,
-            shuffle   = compressor.Shuffle   ?? 1,      // int form — accepted by BuildBloscCodecFromV3
-            typesize  = 1,                              // not in v2 config; read from frame header at decode
+            shuffle,
+            typesize  = elementSize,
             blocksize = compressor.Blocksize ?? 0
         };
 
@@ -285,9 +296,9 @@ public static class CodecFactory
         return value?.ToLowerInvariant() switch
         {
             "noshuffle"    => BloscShuffle.None,
-            "byteshuffle"  => BloscShuffle.ByteShuffle,
+            "shuffle" or "byteshuffle" => BloscShuffle.ByteShuffle,
             "bitshuffle"   => BloscShuffle.BitShuffle,
-            _              => BloscShuffle.ByteShuffle    // default to byte shuffle
+            _ => throw new InvalidDataException($"Unknown Blosc shuffle mode '{value}'.")
         };
     }
 }

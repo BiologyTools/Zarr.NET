@@ -317,11 +317,8 @@ public sealed class OmeZarrWriter : IAsyncDisposable
                 new { name = "y", type = "space", unit = "micrometer" },
                 new { name = "x", type = "space", unit = "micrometer" }
             },
-            datasets                  = datasets,
-            coordinateTransformations = new object[]
-            {
-                new { type = "scale", scale = new[] { 1.0, 1.0, d.PhysicalSizeZ, d.PhysicalSizeY, d.PhysicalSizeX } }
-            }
+            // Each dataset already includes the physical scale. A parent scale would multiply it again.
+            datasets
         };
 
         var rootDoc = new
@@ -344,7 +341,8 @@ public sealed class OmeZarrWriter : IAsyncDisposable
         int                        levelIndex,
         CancellationToken          ct)
     {
-        var elementSize = ZarrDataType.Parse(d.DataType).ElementSize;
+        var dataType    = ZarrDataType.Parse(d.DataType);
+        object fillValue = d.DataType == "bool" ? false : dataType.IsComplex ? new[] { 0, 0 } : 0;
         int chunkY      = Math.Min(d.ChunkY, lvl.SizeY);
         int chunkX      = Math.Min(d.ChunkX, lvl.SizeX);
 
@@ -364,9 +362,9 @@ public sealed class OmeZarrWriter : IAsyncDisposable
                 name          = "default",
                 configuration = new { separator = "/" }
             },
-            fill_value      = 0,
+            fill_value      = fillValue,
             dimension_names = new[] { "t", "c", "z", "y", "x" },
-            codecs          = BuildArrayCodecs(d.Compression, elementSize)
+            codecs          = BuildArrayCodecs(d.Compression, dataType.ElementSize)
         };
 
         await WriteJsonAsync(store, $"{levelIndex}/zarr.json", arrayDoc, ct).ConfigureAwait(false);
@@ -392,7 +390,7 @@ public sealed class OmeZarrWriter : IAsyncDisposable
                     {
                         cname     = "lz4",
                         clevel    = 5,
-                        shuffle   = "byteshuffle",
+                        shuffle   = "shuffle",
                         typesize  = elementSize,
                         blocksize = 0
                     }
