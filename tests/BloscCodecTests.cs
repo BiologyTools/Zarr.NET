@@ -133,10 +133,10 @@ public class BloscCodecTests
     }
 
     [Fact]
-    public async Task RejectsBitshuffleOnRead()
+    public async Task ReadsBitshuffleOnRead()
     {
         var frame = Convert.FromHexString("0201240200010000000100004400000014000000150000001b0001001baa01000b1f000f020039500000000000130000001bff01001baa01001f00010047500000000000");
-        await Assert.ThrowsAsync<NotSupportedException>(() => new BloscCodec().DecodeAsync(frame));
+        Assert.Equal(Pattern(256), await new BloscCodec().DecodeAsync(frame));
     }
 
     [Fact]

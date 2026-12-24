@@ -23,8 +23,8 @@ The reference used locally was C-Blosc 1.21.7.
   splitting are independent. Byte shuffle transposes complete elements in
   each block and preserves trailing bytes.
 * LZ4 and LZ4HC use format ID 1, zlib uses 3 with a zlib wrapper, and
-  Zstandard uses 4. Reject unsupported filters including bitshuffle on
-  encode and compressed decode. A raw copy bypasses filters.
+  Zstandard uses 4. Bitshuffle decoding is supported for complete groups
+  of eight elements; bitshuffle encoding is unsupported. A raw copy bypasses filters.
 
 ### Compatibility
 
@@ -50,8 +50,8 @@ output, which numcodecs 0.17.1 reports as an error. Use nonempty Zarr chunks.
 
 The decoder checks structure before allocating the output. It still allocates
 the entire declared decoded size for structurally valid frames. Restrict chunk
-sizes at the caller when working with untrusted datasets. Bitshuffle, BloscLZ
-and Snappy compression remain unsupported.
+sizes at the caller when working with untrusted datasets. BloscLZ and Snappy
+compression remain unsupported.
 
 ### Frame verification
 
@@ -86,8 +86,8 @@ byte shuffle, explicitly recording the stride in bytes. Read the previous
 `byteshuffle` alias and the previously accepted numeric modes 0, 1 and 2
 for compatibility. Reject missing or unknown modes instead of guessing.
 Require a positive representable stride when shuffling. A no-shuffle
-configuration may omit the stride. Recognizing bitshuffle metadata does
-not add bitshuffle support to the codec.
+configuration may omit the stride. Bitshuffle metadata enables decoding
+of supported Blosc frames; encoding remains unsupported.
 
 [Zarr v2](https://zarr-specs.readthedocs.io/en/latest/v2/v2.0.html) uses
 numeric compressor settings in `.zarray`. For unfiltered fixed-width data,

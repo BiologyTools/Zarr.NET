@@ -5,10 +5,11 @@ A high-performance, fully async C# library for reading and writing OME-Zarr data
 ## Features
 
 ✅ **Zarr v2 & v3 Support** - Automatic version detection and handling  
-✅ **OME-Zarr 0.4 & 0.5** - Full spec compliance for multiscale images, labels, and HCS plates  
+✅ **OME-Zarr 0.4, 0.5 & 0.6** - Multiscale images, labels, and HCS plates; 0.6 coordinate-system metadata is supported
 ✅ **Remote Access** - Read from HTTP/HTTPS, S3  
 ✅ **Physical Coordinates** - ROI reading in real-world units (micrometers, seconds, etc.)  
-✅ **Compression** - Blosc, Gzip, Zstandard (zstd) codec support  
+✅ **OME-Zarr 0.6 Transform Metadata** - Coordinate systems plus parsed and evaluable closed-form transforms
+✅ **Codecs** - Bytes, transpose, Blosc, Gzip, Zstandard (zstd), and CRC32C support
 ✅ **Memory Efficient** - Chunk-level reading with streaming support  
 ✅ **Type Safe** - Strongly typed metadata models and coordinate transformations  
 ✅ **Cross-Platform** - .NET 10.0, works on Windows, Linux, macOS  
@@ -32,6 +33,10 @@ dotnet build
 - ZstdSharp.Port (managed zstd implementation)
 - System.Text.Json
 - AWS SDK S3 (for S3 zarr files)
+
+## Documentation
+
+[/Documentation/ZarrNET](https://BiologyTools.github.io/Documentation/ZarrNET/html/index.html)
 
 ## Quick Start
 
@@ -203,6 +208,66 @@ floating-point Zarr dtypes, including v2 NumPy dtype strings such as `"<f4"` /
 - **Zarr v2** - `.zarray`, `.zattrs`, `.zgroup` files (widely used by Fiji, napari, OMERO)
 - **Zarr v3** - Single `zarr.json` per node (newer spec)
 - Automatic version detection and handling
+
+### OME-Zarr 0.6 transformations
+
+OME-Zarr 0.6 coordinate systems, transform endpoints, and nested transformation
+metadata are retained in the typed API. The point evaluator supports the
+closed-form transform types `identity`, `scale`, `translation`, `mapAxis`,
+`projectAxis`, `affine`, `rotation`, `sequence`, `byDimension`, and
+`bijection`.
+
+```csharp
+using ZarrNET.Core.OmeZarr.Coordinates;
+
+var level = await image.OpenResolutionLevelAsync(datasetIndex: 0);
+var transform = level.Dataset.CoordinateTransformations[0];
+
+// Apply an inline transform to a physical point.
+double[] output = CoordinateTransformationEvaluator.TransformForward(
+    transform, [12.5, 48.0]);
+```
+
+Affine and rotation matrices may be stored inline or in a separate Zarr array.
+Resolve array-backed parameters before evaluating the transform:
+
+```csharp
+var resolved = await TransformParameterResolver.ResolveMatrixAsync(
+    reader.RootGroup,
+    transform,
+    inputRank: 2,
+    outputRank: 2);
+
+double[] output = CoordinateTransformationEvaluator.TransformForward(
+    resolved, [12.5, 48.0]);
+```
+
+`ReadRegionAsync(PhysicalROI)` returns the smallest axis-aligned source box.
+To produce an output grid through a rotated, sheared, or axis-mapped transform,
+resample into the physical region explicitly:
+
+```csharp
+var output = await level.ResamplePhysicalRegionAsync(
+    reader.RootGroup, // resolves array-backed affine/rotation matrices when present
+    new PhysicalROI(origin: [0, 0, 0, -50, -50], size: [1, 1, 1, 100, 100]),
+    outputShape: [1, 1, 1, 512, 512],
+    interpolation: ImageResamplingInterpolation.Linear);
+```
+
+This supports rank-preserving inline closed-form transforms and nearest, linear,
+or cubic B-spline image interpolation. The overload accepting `reader.RootGroup`
+resolves array-backed affine/rotation matrices and direct `coordinates` or
+`displacements` vector fields. Vector fields use a numerical inverse solve for
+pull-based resampling; nested vector-field compositions and rank-changing
+projections are not yet supported.
+
+Scene metadata can be parsed and used to map points across image groups:
+
+```csharp
+var scene = OmeAttributesParser.ParseScene(reader.RawAttributes!.Value);
+var graph = CoordinateTransformationGraph.FromScene(scene!);
+double[] inInstrument1 = graph.TransformPoint(pointInInstrument2, source, destination);
+```
 
 ## API Overview
 
@@ -466,22 +531,34 @@ for (int y = 0; y < height; y += tileSize)
 ```
 
 ## Limitations
-- **Sharded Zarr v3** - Not yet supported (planned).
-- **HTTP store listing** - ListChildNamesAsync() not supported for HTTP stores. Use explicit path navigation.
+- **HTTP store listing** - `ListChildNamesAsync()` works for HTTP stores with v2 `.zmetadata` or v3 inline consolidated metadata. Stores without either still require explicit path navigation.
 - **Write support to HTTP** - Read-only for remote stores. Use LocalFileSystemStore for writing.
-- **Full dataset creation** - Basic region writing works, but no complete writer API yet.
+- **Transform-aware image resampling** - Closed-form, rank-preserving transforms (including array-backed affine/rotation matrices) support nearest, linear, and cubic B-spline output grids. Direct vector fields use a numerical inverse solve; nested vector fields and rank-changing projections remain unsupported.
 
 ## Roadmap
 
 - [x] HTTP/S3 remote store support
 - [x] Blosc codec support
+- [x] Zarr v3 transpose codec support
 - [x] AWS S3 native SDK integration (ListObjects, credentials)
 - [x] Sharded Zarr v3 support
-- [ ] OME-Zarr writer API for creating new datasets
+- [x] OME-Zarr writer API for creating new datasets
 - [x] Parallel chunk reading for improved performance
-- [ ] Zarr v2 → v3 conversion utilities
-- [ ] NGFF transformations support (rotation, affine)
-- [ ] Consolidated metadata (.zmetadata) support for HTTP stores
+- [x] Automated baseline tests for writer/reader round-trips and coordinate transforms
+- [x] Zarr v2 → v3 array conversion utility
+- [ ] Recursive v2 → v3 hierarchy conversion with attributes and group metadata
+- [x] OME-Zarr 0.6 coordinate systems and standard multiscale transforms
+- [x] Closed-form 0.6 point transforms: affine, rotation, axis mapping, projection, sequences, by-dimension, and bijections
+- [x] Array-backed affine and rotation parameter matrices
+- [x] Vector-field `coordinates` and `displacements` transforms with nearest/linear interpolation
+- [x] Cubic (`bspline-cubic`) vector-field interpolation
+- [x] Transform-aware nearest/linear image resampling for rank-preserving closed-form transforms
+- [x] Array-backed affine/rotation matrix resampling
+- [x] Cubic B-spline image resampling
+- [ ] Validate and extend vector-field image resampling (nested compositions)
+- [ ] Rank-changing projection image resampling
+- [x] Scene metadata parsing and cross-image point transformation-graph traversal
+- [x] Consolidated metadata (`.zmetadata` and v3 inline) support for HTTP stores
 
 ## Contributing
 
@@ -489,6 +566,24 @@ Contributions welcome! Please:
 
 1. Follow the existing code style (variable staging pattern, clear separation of concerns)
 2. Add tests for new features
+
+Run the suite before submitting a change:
+
+```bash
+dotnet test ZarrNET.Tests/ZarrNET.Tests.csproj
+```
+
+### Converting a Zarr v2 array to v3
+
+`ZarrV2ToV3Converter` copies decoded chunks into a portable v3 bytes pipeline.
+It currently converts one non-root array; converting an entire hierarchy,
+including group metadata and attributes, remains future work.
+
+```csharp
+await ZarrV2ToV3Converter.ConvertArrayAsync(
+    sourceStore, "0",
+    destinationStore, "converted/0");
+```
 3. Update documentation
 4. Open an issue first for major changes
 

@@ -34,6 +34,7 @@ public static class OmeAttributesParser
     public enum OmeNodeType
     {
         Unknown,
+        Scene,
         MultiscaleImage,
         Plate,
         Well,
@@ -63,6 +64,9 @@ public static class OmeAttributesParser
 
         if (attrs.TryGetProperty("labels", out _))
             return OmeNodeType.LabelGroup;
+
+        if (attrs.TryGetProperty("scene", out _))
+            return OmeNodeType.Scene;
 
         if (attrs.TryGetProperty("multiscales", out _))
         {
@@ -134,6 +138,25 @@ public static class OmeAttributesParser
         return JsonSerializer.Deserialize<MultiscaleMetadataJson[]>(multiscalesEl.GetRawText(), _options)
                !.Select(ToMultiscaleMetadata)
                .ToArray();
+    }
+
+    /// <summary>Parses optional OME-Zarr 0.6 scene metadata.</summary>
+    public static SceneMetadata? ParseScene(JsonElement attributes)
+    {
+        var resolved = ResolveOmeAttributes(attributes);
+        if (!resolved.TryGetProperty("scene", out var sceneEl))
+            return null;
+
+        var scene = JsonSerializer.Deserialize<SceneMetadataJson>(sceneEl.GetRawText(), _options)
+            ?? throw new InvalidOperationException("Failed to deserialize scene metadata.");
+        return new SceneMetadata
+        {
+            CoordinateSystems = scene.CoordinateSystems?.Select(ToCoordinateSystemMetadata).ToArray()
+                ?? Array.Empty<CoordinateSystemMetadata>(),
+            CoordinateTransformations = scene.CoordinateTransformations?
+                .Select(ToCoordinateTransformation).ToArray()
+                ?? Array.Empty<CoordinateTransformation>()
+        };
     }
 
     public static PlateMetadata ParsePlate(JsonElement attributes)
@@ -258,6 +281,8 @@ public static class OmeAttributesParser
             Name     = json.Name,
             Type     = json.Type,
             Axes     = json.Axes?.Select(ToAxisMetadata).ToArray() ?? Array.Empty<AxisMetadata>(),
+            CoordinateSystems = json.CoordinateSystems?.Select(ToCoordinateSystemMetadata).ToArray()
+                ?? Array.Empty<CoordinateSystemMetadata>(),
             Datasets = json.Datasets?.Select(ToDatasetMetadata).ToArray() ?? Array.Empty<DatasetMetadata>(),
             CoordinateTransformations = json.CoordinateTransformations?
                 .Select(ToCoordinateTransformation).ToArray(),
@@ -265,7 +290,18 @@ public static class OmeAttributesParser
         };
 
     private static AxisMetadata ToAxisMetadata(AxisMetadataJson json) =>
-        new() { Name = json.Name ?? string.Empty, Type = json.Type, Unit = json.Unit };
+        new()
+        {
+            Name = json.Name ?? string.Empty, Type = json.Type, Unit = json.Unit,
+            Discrete = json.Discrete, LongName = json.LongName
+        };
+
+    private static CoordinateSystemMetadata ToCoordinateSystemMetadata(CoordinateSystemMetadataJson json) =>
+        new()
+        {
+            Name = json.Name ?? string.Empty,
+            Axes = json.Axes?.Select(ToAxisMetadata).ToArray() ?? Array.Empty<AxisMetadata>()
+        };
 
     private static DatasetMetadata ToDatasetMetadata(DatasetMetadataJson json) =>
         new()
@@ -281,8 +317,48 @@ public static class OmeAttributesParser
             Type        = json.Type ?? string.Empty,
             Scale       = json.Scale,
             Translation = json.Translation,
-            Path        = json.Path
+            Path        = json.Path,
+            Name        = json.Name,
+            Input       = ToCoordinateSystemReference(json.Input),
+            Output      = ToCoordinateSystemReference(json.Output),
+            Affine      = json.Affine,
+            Rotation    = json.Rotation,
+            MapAxis     = json.MapAxis,
+            CreatedOutputs = json.CreatedOutputs,
+            DroppedInputs  = json.DroppedInputs,
+            Interpolation  = json.Interpolation,
+            Transformations = !string.Equals(json.Type, "byDimension", StringComparison.OrdinalIgnoreCase)
+                ? json.Transformations?.Select(ToCoordinateTransformation).ToArray()
+                    ?? Array.Empty<CoordinateTransformation>()
+                : Array.Empty<CoordinateTransformation>(),
+            ByDimensionTransformations = string.Equals(json.Type, "byDimension", StringComparison.OrdinalIgnoreCase)
+                ? json.Transformations?.Select(ToByDimensionTransformation).ToArray()
+                    ?? Array.Empty<ByDimensionTransformation>()
+                : Array.Empty<ByDimensionTransformation>(),
+            Forward = json.Forward is null ? null : ToCoordinateTransformation(json.Forward),
+            Inverse = json.Inverse is null ? null : ToCoordinateTransformation(json.Inverse)
         };
+
+    private static CoordinateTransformation ToCoordinateTransformation(JsonElement json) =>
+        ToCoordinateTransformation(JsonSerializer.Deserialize<CoordinateTransformationJson>(json.GetRawText(), _options)
+            ?? throw new InvalidOperationException("Invalid nested coordinate transformation."));
+
+    private static ByDimensionTransformation ToByDimensionTransformation(JsonElement json) =>
+        ToByDimensionTransformation(JsonSerializer.Deserialize<ByDimensionTransformationJson>(json.GetRawText(), _options)
+            ?? throw new InvalidOperationException("Invalid byDimension transformation entry."));
+
+    private static ByDimensionTransformation ToByDimensionTransformation(ByDimensionTransformationJson json) =>
+        new()
+        {
+            InputAxes = json.InputAxes ?? Array.Empty<int>(),
+            OutputAxes = json.OutputAxes ?? Array.Empty<int>(),
+            Transformation = json.Transformation is null
+                ? throw new InvalidOperationException("byDimension entry is missing 'transformation'.")
+                : ToCoordinateTransformation(json.Transformation)
+        };
+
+    private static CoordinateSystemReference? ToCoordinateSystemReference(CoordinateSystemReferenceJson? json) =>
+        json is null ? null : new CoordinateSystemReference { Name = json.Name, Path = json.Path };
 
     private static OmeMetadata ToOmeMetadata(OmeMetadataJson json) =>
         new()
@@ -321,6 +397,8 @@ public static class OmeAttributesParser
         [JsonPropertyName("name")]        public string? Name     { get; init; }
         [JsonPropertyName("type")]        public string? Type     { get; init; }
         [JsonPropertyName("axes")]        public AxisMetadataJson[]? Axes { get; init; }
+        [JsonPropertyName("coordinateSystems")]
+        public CoordinateSystemMetadataJson[]? CoordinateSystems { get; init; }
         [JsonPropertyName("datasets")]    public DatasetMetadataJson[]? Datasets { get; init; }
         [JsonPropertyName("coordinateTransformations")]
         public CoordinateTransformationJson[]? CoordinateTransformations { get; init; }
@@ -332,6 +410,22 @@ public static class OmeAttributesParser
         [JsonPropertyName("name")] public string? Name { get; init; }
         [JsonPropertyName("type")] public string? Type { get; init; }
         [JsonPropertyName("unit")] public string? Unit { get; init; }
+        [JsonPropertyName("discrete")] public bool? Discrete { get; init; }
+        [JsonPropertyName("longName")] public string? LongName { get; init; }
+    }
+
+    private sealed class CoordinateSystemMetadataJson
+    {
+        [JsonPropertyName("name")] public string? Name { get; init; }
+        [JsonPropertyName("axes")] public AxisMetadataJson[]? Axes { get; init; }
+    }
+
+    private sealed class SceneMetadataJson
+    {
+        [JsonPropertyName("coordinateSystems")]
+        public CoordinateSystemMetadataJson[]? CoordinateSystems { get; init; }
+        [JsonPropertyName("coordinateTransformations")]
+        public CoordinateTransformationJson[]? CoordinateTransformations { get; init; }
     }
 
     /// <summary>
@@ -355,7 +449,8 @@ public static class OmeAttributesParser
                 throw new JsonException(
                     $"Unexpected token {reader.TokenType} reading AxisMetadataJson.");
 
-            string? name = null, type = null, unit = null;
+            string? name = null, type = null, unit = null, longName = null;
+            bool? discrete = null;
 
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
             {
@@ -370,11 +465,16 @@ public static class OmeAttributesParser
                     case "name": name = reader.GetString(); break;
                     case "type": type = reader.GetString(); break;
                     case "unit": unit = reader.GetString(); break;
+                    case "discrete": discrete = reader.GetBoolean(); break;
+                    case "longname": longName = reader.GetString(); break;
                     default:     reader.Skip();             break;
                 }
             }
 
-            return new AxisMetadataJson { Name = name, Type = type, Unit = unit };
+            return new AxisMetadataJson
+            {
+                Name = name, Type = type, Unit = unit, Discrete = discrete, LongName = longName
+            };
         }
 
         public override void Write(
@@ -386,6 +486,8 @@ public static class OmeAttributesParser
             if (value.Name is not null) writer.WriteString("name", value.Name);
             if (value.Type is not null) writer.WriteString("type", value.Type);
             if (value.Unit is not null) writer.WriteString("unit", value.Unit);
+            if (value.Discrete is not null) writer.WriteBoolean("discrete", value.Discrete.Value);
+            if (value.LongName is not null) writer.WriteString("longName", value.LongName);
             writer.WriteEndObject();
         }
     }
@@ -400,9 +502,35 @@ public static class OmeAttributesParser
     private sealed class CoordinateTransformationJson
     {
         [JsonPropertyName("type")]        public string?   Type        { get; init; }
+        [JsonPropertyName("name")]        public string?   Name        { get; init; }
         [JsonPropertyName("scale")]       public double[]? Scale       { get; init; }
         [JsonPropertyName("translation")] public double[]? Translation { get; init; }
         [JsonPropertyName("path")]        public string?   Path        { get; init; }
+        [JsonPropertyName("input")] public CoordinateSystemReferenceJson? Input { get; init; }
+        [JsonPropertyName("output")] public CoordinateSystemReferenceJson? Output { get; init; }
+        [JsonPropertyName("affine")] public double[][]? Affine { get; init; }
+        [JsonPropertyName("rotation")] public double[][]? Rotation { get; init; }
+        [JsonPropertyName("mapAxis")] public int[]? MapAxis { get; init; }
+        [JsonPropertyName("createdOutputs")] public int[]? CreatedOutputs { get; init; }
+        [JsonPropertyName("droppedInputs")] public int[]? DroppedInputs { get; init; }
+        [JsonPropertyName("interpolation")] public string? Interpolation { get; init; }
+        [JsonPropertyName("transformations")]
+        public JsonElement[]? Transformations { get; init; }
+        [JsonPropertyName("forward")] public CoordinateTransformationJson? Forward { get; init; }
+        [JsonPropertyName("inverse")] public CoordinateTransformationJson? Inverse { get; init; }
+    }
+
+    private sealed class ByDimensionTransformationJson
+    {
+        [JsonPropertyName("inputAxes")] public int[]? InputAxes { get; init; }
+        [JsonPropertyName("outputAxes")] public int[]? OutputAxes { get; init; }
+        [JsonPropertyName("transformation")] public CoordinateTransformationJson? Transformation { get; init; }
+    }
+
+    private sealed class CoordinateSystemReferenceJson
+    {
+        [JsonPropertyName("name")] public string? Name { get; init; }
+        [JsonPropertyName("path")] public string? Path { get; init; }
     }
 
     private sealed class PlateMetadataJson
