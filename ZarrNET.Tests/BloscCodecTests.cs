@@ -110,14 +110,14 @@ public sealed class BloscCodecTests
     }
 
     [Fact]
-    public async Task EncodeAsync_WritesOneStandardStreamPerBlock()
+    public async Task EncodeAsync_WritesStandardSplitStreamsForEligibleBlocks()
     {
         byte[] expected = Enumerable.Range(0, 1032).Select(i => (byte)(i % 16)).ToArray();
         var codec = new BloscCodec(cname: "lz4", typesize: 2, blocksize: 257);
         byte[] frame = await codec.EncodeAsync(expected);
 
         Assert.Equal(2, frame[0]);
-        Assert.Equal(0x31, frame[2]);  // LZ4, one stream per block, byte shuffle.
+        Assert.Equal(0x21, frame[2]);  // LZ4, split eligible full blocks, byte shuffle.
         int blockSize = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(8));
         Assert.Equal(256, blockSize);
         int blocks = (expected.Length - 1) / blockSize + 1;
@@ -125,7 +125,15 @@ public sealed class BloscCodecTests
         {
             int start = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(16 + 4 * i));
             int end = i == blocks - 1 ? frame.Length : BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(20 + 4 * i));
-            Assert.Equal(end - start - 4, BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(start)));
+            int position = start;
+            int streams = i == blocks - 1 ? 1 : 2;
+            for (int stream = 0; stream < streams; stream++)
+            {
+                int stored = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(position));
+                Assert.True(stored >= 0);
+                position += 4 + stored;
+            }
+            Assert.Equal(end, position);
         }
         Assert.Equal(expected, await codec.DecodeAsync(frame));
     }
