@@ -276,6 +276,56 @@ public sealed class S3ZarrStore : IZarrStore
     /// <summary>Maximum number of retry attempts for transient S3 errors.</summary>
     private const int MaxRetries = 3;
 
+    public async Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        IZarrStore.ValidateReadKey(key);
+        ct.ThrowIfCancellationRequested();
+        try
+        {
+            var response = await _s3Client.GetObjectAsync(new GetObjectRequest
+            {
+                BucketName = _bucketName,
+                Key = BuildS3Key(key)
+            }, ct).ConfigureAwait(false);
+            return new ObjectResponseStream(response);
+        }
+        catch (AmazonS3Exception ex) when (IsNotFound(ex))
+        {
+            return null;
+        }
+    }
+
+    private sealed class ObjectResponseStream(GetObjectResponse response) : Stream
+    {
+        private readonly Stream content = response.ResponseStream;
+
+        public override bool CanRead => content.CanRead;
+        public override bool CanSeek => content.CanSeek;
+        public override bool CanWrite => false;
+        public override long Length => content.Length;
+        public override long Position { get => content.Position; set => content.Position = value; }
+        public override void Flush() => content.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => content.Read(buffer, offset, count);
+        public override int Read(Span<byte> buffer) => content.Read(buffer);
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            content.ReadAsync(buffer, offset, count, cancellationToken);
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            content.ReadAsync(buffer, cancellationToken);
+        public override Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken) =>
+            content.CopyToAsync(destination, bufferSize, cancellationToken);
+        public override long Seek(long offset, SeekOrigin origin) => content.Seek(offset, origin);
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                response.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
     public async Task<byte[]?> ReadAsync(string key, CancellationToken ct = default)
     {
         // Retry counter is local to each call — prevents cross-call state
@@ -493,7 +543,7 @@ public sealed class S3ZarrStore : IZarrStore
 
             var response = await _s3Client.ListObjectsV2Async(request, ct).ConfigureAwait(false);
 
-            foreach (var obj in response.S3Objects)
+            foreach (var obj in response.S3Objects ?? [])
             {
                 var relativeKey = StripPrefix(obj.Key);
                 if (relativeKey.Length > 0)
@@ -505,6 +555,18 @@ public sealed class S3ZarrStore : IZarrStore
         while (continuation is not null);
 
         return results;
+    }
+
+    public async Task<IReadOnlyList<string>?> TryListStoredKeysAsync(string prefix, CancellationToken ct = default)
+    {
+        try
+        {
+            return await ListAsync(prefix, ct).ConfigureAwait(false);
+        }
+        catch (AmazonS3Exception ex) when (ex.StatusCode == HttpStatusCode.Forbidden || ex.ErrorCode == "AccessDenied")
+        {
+            return null;
+        }
     }
 
     // =========================================================================
@@ -525,7 +587,10 @@ public sealed class S3ZarrStore : IZarrStore
 
         await _s3Client.DeleteObjectAsync(request, ct).ConfigureAwait(false);
 
-        s_metadataCache.TryRemove(BuildCacheKey(key), out _);
+        var cacheKey = BuildCacheKey(key);
+        s_metadataCache.TryRemove(cacheKey, out _);
+        if (s_chunkCaches.TryGetValue(_cacheBaseKey, out var chunkCache))
+            chunkCache.Remove(cacheKey);
     }
 
     // =========================================================================

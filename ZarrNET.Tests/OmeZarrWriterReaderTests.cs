@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+using System.Text.Json.Nodes;
 using ZarrNET.Core;
 using ZarrNET.Core.OmeZarr.Coordinates;
 using Xunit;
@@ -34,5 +36,31 @@ public sealed class OmeZarrWriterReaderTests
         Assert.Equal(expected, physicalResult.Data);
         Assert.Equal(new long[] { 1, 1, 1, 2, 3 }, physicalResult.Shape);
         Assert.Equal("0.6", reader.NgffVersion);
+    }
+
+    [Fact]
+    public async Task Reader_UsesDeclaredFillInUnstoredImageTile()
+    {
+        using var workspace = new TestWorkspace();
+        var descriptor = new BioImageDescriptor(3, 2, new ZCT(1, 1, 1))
+        {
+            DataType = "uint16",
+            Compression = ZarrCompression.None
+        };
+        await using (var writer = await OmeZarrWriter.CreateAsync(workspace.Path, descriptor))
+        {
+            // Create metadata for a sparse acquisition without materializing its tile.
+        }
+        string metadataPath = Path.Combine(workspace.Path, "0", "zarr.json");
+        var metadata = JsonNode.Parse(await File.ReadAllTextAsync(metadataPath))!;
+        metadata["fill_value"] = 2345;
+        await File.WriteAllTextAsync(metadataPath, metadata.ToJsonString());
+
+        await using var reader = await OmeZarrReader.OpenAsync(workspace.Path);
+        var level = await reader.AsMultiscaleImage().OpenResolutionLevelAsync(0);
+        var tile = await level.ReadTileAsync(0, 0, 3, 2);
+
+        Assert.Equal<ushort>([2345, 2345, 2345, 2345, 2345, 2345],
+            MemoryMarshal.Cast<byte, ushort>(tile!.Data).ToArray());
     }
 }

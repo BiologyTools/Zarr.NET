@@ -109,7 +109,7 @@ public static class CodecFactory
             ? clevelProp.GetInt32()
             : 5;
 
-        // shuffle — v3 spec uses string ("noshuffle", "byteshuffle", "bitshuffle")
+        // Zarr v3 uses "noshuffle", "shuffle", or "bitshuffle".
         // but some implementations also write integers — accept both
         var shuffle = BloscShuffle.ByteShuffle;
         if (cfg?.TryGetProperty("shuffle", out var shuffleProp) == true)
@@ -295,7 +295,7 @@ public static class CodecFactory
         return value?.ToLowerInvariant() switch
         {
             "noshuffle"    => BloscShuffle.None,
-            "byteshuffle"  => BloscShuffle.ByteShuffle,
+            "shuffle" or "byteshuffle" => BloscShuffle.ByteShuffle,
             "bitshuffle"   => BloscShuffle.BitShuffle,
             _              => BloscShuffle.ByteShuffle    // default to byte shuffle
         };

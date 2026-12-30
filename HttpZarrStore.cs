@@ -129,6 +129,20 @@ public sealed class HttpZarrStore : IZarrStore
     /// <summary>Maximum number of retry attempts for transient HTTP errors.</summary>
     private const int MaxRetries = 3;
 
+    public async Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        IZarrStore.ValidateReadKey(key);
+        try
+        {
+            return await _httpClient.GetStreamAsync(BuildUrl(key), ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
     public async Task<byte[]?> ReadAsync(string key, CancellationToken ct = default)
     {
         int retry = 0;

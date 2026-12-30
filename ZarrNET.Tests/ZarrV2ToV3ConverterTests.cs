@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 using ZarrNET.Core.Zarr;
 using ZarrNET.Core.Zarr.Store;
 using Xunit;
@@ -30,5 +32,91 @@ public sealed class ZarrV2ToV3ConverterTests
 
         Assert.Equal(3, converted.Metadata.ZarrVersion);
         Assert.Equal(new byte[] { 0, 1, 2, 3, 4, 5 }, result);
+    }
+
+    [Theory]
+    [InlineData("|u1", "73", "73")]
+    [InlineData("|b1", "1", "true")]
+    [InlineData("<f4", "\"NaN\"", "\"NaN\"")]
+    [InlineData("<c8", "0", "[0,0]")]
+    [InlineData("<c8", "[2,-3]", "[2,-3]")]
+    [InlineData("<c16", "null", "[0,0]")]
+    public async Task ConvertArrayAsync_RecordsCompatibleFillValue(string dtype, string sourceFill, string expectedFill)
+    {
+        using var sourceWorkspace = new TestWorkspace();
+        using var destinationWorkspace = new TestWorkspace();
+        await using var sourceStore = new LocalFileSystemStore(sourceWorkspace.Path);
+        await using var destinationStore = new LocalFileSystemStore(destinationWorkspace.Path);
+        await sourceStore.WriteAsync(".zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("0/.zarray", Encoding.UTF8.GetBytes($$$"""
+            {"zarr_format":2,"shape":[2],"chunks":[2],"dtype":"{{{dtype}}}","order":"C",
+             "fill_value":{{{sourceFill}}},"dimension_separator":".","filters":null,"compressor":null}
+            """));
+
+        var source = await (await ZarrGroup.OpenRootAsync(sourceStore)).OpenArrayAsync("0");
+        byte[] sourcePixels = await source.ReadRegionAsync([0], [2]);
+        await ZarrV2ToV3Converter.ConvertArrayAsync(sourceStore, "0", destinationStore, "converted");
+        var converted = await (await ZarrGroup.OpenRootAsync(destinationStore)).OpenArrayAsync("converted");
+
+        using var expected = JsonDocument.Parse(expectedFill);
+        Assert.True(JsonElement.DeepEquals(expected.RootElement, converted.Metadata.FillValue!.Value));
+        Assert.Empty(await destinationStore.ListAsync("converted/c"));
+        Assert.Equal(sourcePixels, await converted.ReadRegionAsync([0], [2]));
+    }
+
+    [Fact]
+    public async Task ConvertArrayAsync_PreservesMissingAndCompactEdgeChunks()
+    {
+        using var sourceWorkspace = new TestWorkspace();
+        using var destinationWorkspace = new TestWorkspace();
+        await using var sourceStore = new LocalFileSystemStore(sourceWorkspace.Path);
+        await using var destinationStore = new LocalFileSystemStore(destinationWorkspace.Path);
+        await sourceStore.WriteAsync(".zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("0/.zarray", Encoding.UTF8.GetBytes("""
+            {"zarr_format":2,"shape":[2,5],"chunks":[2,2],"dtype":">u2","order":"C","fill_value":4660,
+             "dimension_separator":"/","filters":null,"compressor":null}
+            """));
+        await sourceStore.WriteAsync("0/0/0", new byte[] { 0, 1, 0, 2, 0, 3, 0, 4 });
+        await sourceStore.WriteAsync("0/0/2", new byte[] { 0, 5, 0, 6 });
+
+        await ZarrV2ToV3Converter.ConvertArrayAsync(sourceStore, "0", destinationStore, "converted");
+
+        Assert.Equal(new[] { "converted/c/0/0", "converted/c/0/2" }, await destinationStore.ListAsync("converted/c"));
+        byte[] edge = Assert.IsType<byte[]>(await destinationStore.ReadAsync("converted/c/0/2"));
+        Assert.Equal<byte>([5, 0, 0x34, 0x12, 6, 0, 0x34, 0x12], edge);
+        var converted = await (await ZarrGroup.OpenRootAsync(destinationStore)).OpenArrayAsync("converted");
+        byte[] pixels = await converted.ReadRegionAsync([0, 0], [2, 5]);
+        Assert.Equal<ushort>([1, 2, 4660, 4660, 5, 3, 4, 4660, 4660, 6], MemoryMarshal.Cast<byte, ushort>(pixels).ToArray());
+    }
+
+    [Fact]
+    public async Task ConvertArrayAsync_ReplacesStoredChunksAndRemovesKeysThatBecameMissing()
+    {
+        using var sourceWorkspace = new TestWorkspace();
+        using var destinationWorkspace = new TestWorkspace();
+        await using var sourceStore = new LocalFileSystemStore(sourceWorkspace.Path);
+        await using var destinationStore = new LocalFileSystemStore(destinationWorkspace.Path);
+        await sourceStore.WriteAsync(".zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("0/.zarray", Encoding.UTF8.GetBytes("""
+            {"zarr_format":2,"shape":[4],"chunks":[2],"dtype":"|u1","order":"C","fill_value":73,
+             "dimension_separator":".","filters":null,"compressor":null}
+            """));
+        await sourceStore.WriteAsync("0/0", new byte[] { 1, 2 });
+        await sourceStore.WriteAsync("0/1", new byte[] { 3, 4 });
+        await ZarrV2ToV3Converter.ConvertArrayAsync(sourceStore, "0", destinationStore, "converted");
+        await destinationStore.WriteAsync("other/c/0", new byte[] { 8, 9 });
+
+        await sourceStore.WriteAsync("0/0", new byte[] { 73, 73 });
+        await sourceStore.DeleteAsync("0/1");
+        await ZarrV2ToV3Converter.ConvertArrayAsync(sourceStore, "0", destinationStore, "converted/");
+
+        byte[] storedFill = Assert.IsType<byte[]>(await destinationStore.ReadAsync("converted/c/0"));
+        Assert.Equal<byte>([73, 73], storedFill);
+        Assert.False(await destinationStore.ExistsAsync("converted/c/1"));
+        byte[] sibling = Assert.IsType<byte[]>(await destinationStore.ReadAsync("other/c/0"));
+        Assert.Equal<byte>([8, 9], sibling);
+        var converted = await (await ZarrGroup.OpenRootAsync(destinationStore)).OpenArrayAsync("converted");
+        byte[] pixels = await converted.ReadRegionAsync([0], [4]);
+        Assert.Equal<byte>([73, 73, 73, 73], pixels);
     }
 }

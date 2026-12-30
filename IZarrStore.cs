@@ -18,6 +18,27 @@ public interface IZarrStore : IAsyncDisposable
     /// <summary>Reads raw bytes for a key. Returns null if the key does not exist.</summary>
     Task<byte[]?> ReadAsync(string key, CancellationToken ct = default);
 
+    /// <summary>
+    /// Opens a readable stream for a store-relative key, or returns null when the key is missing.
+    /// The caller must dispose the stream before disposing the store and pass cancellation to each read.
+    /// The default implementation buffers the object for stores that only implement byte-array reads.
+    /// </summary>
+    async Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        ValidateReadKey(key);
+        ct.ThrowIfCancellationRequested();
+        var data = await ReadAsync(key, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        return data == null ? null : new MemoryStream(data, writable: false);
+    }
+
+    internal static void ValidateReadKey(string key)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(key);
+        if (key.Contains('\\') || key.Split('/').Any(segment => segment is "" or "." or ".."))
+            throw new ArgumentException("Use a relative store key with forward-slash-separated segments.", nameof(key));
+    }
+
     /// <summary>Reads raw bytes into caller-owned memory. Returns null if the key does not exist.</summary>
     async Task<int?> ReadAsync(string key, Memory<byte> destination, CancellationToken ct = default)
     {
@@ -82,6 +103,13 @@ public interface IZarrStore : IAsyncDisposable
     /// Pass an empty string to list from the root.
     /// </summary>
     Task<IReadOnlyList<string>> ListAsync(string prefix = "", CancellationToken ct = default);
+
+    /// <summary>
+    /// Returns a complete listing of stored keys, including chunk objects, under the
+    /// given path prefix. A null result asks the caller to probe individual keys.
+    /// </summary>
+    Task<IReadOnlyList<string>?> TryListStoredKeysAsync(string prefix, CancellationToken ct = default)
+        => Task.FromResult<IReadOnlyList<string>?>(null);
 
     /// <summary>Deletes a key. No-ops silently if the key does not exist.</summary>
     Task DeleteAsync(string key, CancellationToken ct = default);

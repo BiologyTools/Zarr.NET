@@ -100,6 +100,18 @@ public sealed class ChunkLruCache
         }
     }
 
+    internal void Remove(string key)
+    {
+        lock (_lock)
+        {
+            if (_map.Remove(key, out var node))
+            {
+                _order.Remove(node);
+                _currentBytes -= node.Value.Data.Length;
+            }
+        }
+    }
+
     /// <summary>
     /// Removes all entries immediately.
     /// </summary>

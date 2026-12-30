@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ZarrNET;
@@ -36,9 +37,11 @@ public sealed class ZarrArray
     private readonly long   _chunkElementCount;
     private readonly long[] _chunkCounts;
     private readonly int    _fullChunkByteCount;
+    private readonly byte[]? _fillElement;
     private readonly bool   _canStoreDecodedBytesWithoutTransform;
 
     public ZarrArrayMetadata Metadata { get; }
+    internal int DecodedChunkByteCount => _fullChunkByteCount;
 
     internal ZarrArray(IZarrStore store, string arrayPath, ZarrArrayMetadata metadata)
     {
@@ -56,6 +59,20 @@ public sealed class ZarrArray
         _chunkCounts = ComputeChunkCounts(_chunkShapeLong);
         _fullChunkByteCount = checked((int)(_chunkElementCount * Metadata.DataType.ElementSize));
         _canStoreDecodedBytesWithoutTransform = _pipeline.CanStoreDecodedBytesWithoutTransform;
+        if (metadata.FillValue is { } fillValue)
+        {
+            try
+            {
+                byte[] element = metadata.DataType.EncodeFillElement(fillValue);
+                if (Array.Exists(element, static value => value != 0))
+                    _fillElement = element;
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OverflowException)
+            {
+                throw new InvalidDataException(
+                    $"Invalid fill_value for Zarr array '{_arrayPath}' of type {metadata.DataType}.", ex);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -245,6 +262,68 @@ public sealed class ZarrArray
         return await ReadChunkAsync(chunk.ChunkCoord, shardCache, ct).ConfigureAwait(false);
     }
 
+    internal async Task<IReadOnlyList<ZarrChunkRef>?> TryListStoredChunksAsync(CancellationToken ct)
+    {
+        EnsureNonShardedEncodedChunkAccess();
+        string chunkPath = Metadata.ZarrVersion == 2 ? _arrayPath : $"{_arrayPath}/c";
+        var keys = await _store.TryListStoredKeysAsync(chunkPath, ct).ConfigureAwait(false);
+        if (keys == null)
+            return null;
+
+        string prefix = chunkPath + "/";
+        var chunks = ParseStoredChunks(keys, prefix, Metadata.ChunkKeySeparator, ct);
+        // Older v2 writers sometimes used slash-separated keys without declaring them.
+        // Chunk zero can be absent, so check the listing if the default found nothing.
+        if (chunks.Count == 0 && Metadata.ZarrVersion == 2 && Metadata.Rank > 1 &&
+            !Metadata.HasDeclaredChunkKeySeparator && Metadata.ChunkKeySeparator == ".")
+            return ParseStoredChunks(keys, prefix, "/", ct);
+
+        return chunks;
+    }
+
+    private List<ZarrChunkRef> ParseStoredChunks(
+        IReadOnlyList<string> keys, string prefix, string separator, CancellationToken ct)
+    {
+        var chunks = new List<ZarrChunkRef>();
+        foreach (string key in keys)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!key.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+
+            string relativeKey = key[prefix.Length..];
+            string[] parts = relativeKey.Split(separator);
+            if (parts.Length != Metadata.Rank)
+                continue;
+
+            var coordinates = new long[Metadata.Rank];
+            int axis = 0;
+            for (; axis < coordinates.Length; axis++)
+            {
+                if (!long.TryParse(parts[axis], NumberStyles.None, CultureInfo.InvariantCulture, out coordinates[axis]) ||
+                    coordinates[axis] >= _chunkCounts[axis])
+                    break;
+            }
+            if (axis == coordinates.Length && relativeKey == string.Join(separator, coordinates))
+                chunks.Add(BuildChunkRef(coordinates) with { Key = key });
+        }
+        return chunks;
+    }
+
+    internal Task<byte[]?> ReadStoredChunkDecodedAsync(ZarrChunkRef chunk, CancellationToken ct)
+    {
+        EnsureNonShardedEncodedChunkAccess();
+        ValidateChunkRef(chunk);
+        return ReadDirectChunkAsync(chunk.ChunkCoord, ct, chunk.Key);
+    }
+
+    internal Task DeleteStoredChunkAsync(ZarrChunkRef chunk, CancellationToken ct)
+    {
+        EnsureNonShardedEncodedChunkAccess();
+        ValidateChunkRef(chunk);
+        return _store.DeleteAsync(BuildChunkKey(chunk.ChunkCoord), ct);
+    }
+
     /// <summary>
     /// Reads a full logical chunk into caller-owned memory. The destination must be
     /// at least the full effective chunk byte count. When <paramref name="allowBorrowedBuffer"/>
@@ -277,7 +356,7 @@ public sealed class ZarrArray
 
             if (bytesRead is null)
             {
-                BuildFillValueChunk().CopyTo(chunkDestination);
+                FillChunk(chunkDestination.Span);
                 return;
             }
 
@@ -286,7 +365,7 @@ public sealed class ZarrArray
 
             var normalized = PadOrValidateDecodedChunk(
                 chunkDestination[..bytesRead.Value].ToArray(),
-                chunk.ChunkCoord);
+                chunk.ChunkCoord, key);
             normalized.CopyTo(chunkDestination);
             return;
         }
@@ -604,16 +683,16 @@ public sealed class ZarrArray
             return await ReadShardedChunkAsync(chunkCoord, shardCache!, ct).ConfigureAwait(false);
 
         // Non-sharded path — one store key per chunk
-        return await ReadDirectChunkAsync(chunkCoord, ct).ConfigureAwait(false);
+        return await ReadDirectChunkAsync(chunkCoord, ct).ConfigureAwait(false) ?? BuildFillValueChunk();
     }
 
     // -------------------------------------------------------------------------
     // Non-sharded chunk read
     // -------------------------------------------------------------------------
 
-    private async Task<byte[]> ReadDirectChunkAsync(long[] chunkCoord, CancellationToken ct)
+    private async Task<byte[]?> ReadDirectChunkAsync(long[] chunkCoord, CancellationToken ct, string? storedKey = null)
     {
-        var key = BuildChunkKey(chunkCoord);
+        var key = storedKey ?? BuildChunkKey(chunkCoord);
         await s_globalFetchSemaphore.WaitAsync(ct).ConfigureAwait(false);
         byte[]? bytes;
         try
@@ -626,9 +705,17 @@ public sealed class ZarrArray
         }
 
         if (bytes is null)
-            return BuildFillValueChunk();
+            return null;
 
-        var decoded = await _pipeline.DecodeAsync(bytes, ct).ConfigureAwait(false);
+        byte[] decoded;
+        try
+        {
+            decoded = await _pipeline.DecodeAsync(bytes, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+        {
+            throw new InvalidDataException($"Could not decode Zarr chunk '{key}'. {ex.Message}", ex);
+        }
         if (s_readDebugCount < 8)
         {
             Log($"[ZarrArray.ReadDirectChunkAsync] chunk={string.Join(",", chunkCoord)} encodedLen={bytes.Length} " +
@@ -642,7 +729,7 @@ public sealed class ZarrArray
                 $"encodedSample={SampleBytes(bytes)} decodedLen={decoded.Length} decodedSample={SampleBytes(decoded)} decodedU16={SampleU16(decoded)}");
         }
 
-        return PadOrValidateDecodedChunk(decoded, chunkCoord);
+        return PadOrValidateDecodedChunk(decoded, chunkCoord, key);
     }
 
     // -------------------------------------------------------------------------
@@ -687,13 +774,22 @@ public sealed class ZarrArray
             return BuildFillValueChunk();
 
         // Extract the inner chunk from the shard
-        var innerChunkBytes = await ShardReader.ReadInnerChunkAsync(
-            shardBytes, innerChunkCoord, sharding, ct).ConfigureAwait(false);
+        byte[]? innerChunkBytes;
+        try
+        {
+            innerChunkBytes = await ShardReader.ReadInnerChunkAsync(
+                shardBytes, innerChunkCoord, sharding, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+        {
+            throw new InvalidDataException(
+                $"Could not decode Zarr inner chunk [{string.Join(", ", chunkCoord)}] in shard '{shardKey}'. {ex.Message}", ex);
+        }
 
         if (innerChunkBytes is null)
             return BuildFillValueChunk();
 
-        var padded = PadOrValidateDecodedChunk(innerChunkBytes, chunkCoord);
+        var padded = PadOrValidateDecodedChunk(innerChunkBytes, chunkCoord, shardKey);
         if (s_readDebugCount < 8)
         {
             Log($"[ZarrArray.ReadShardedChunkAsync] chunk={string.Join(",", chunkCoord)} innerLen={innerChunkBytes.Length} " +
@@ -707,34 +803,26 @@ public sealed class ZarrArray
     // Decoded chunk validation / padding (shared by both paths)
     // -------------------------------------------------------------------------
 
-    private byte[] PadOrValidateDecodedChunk(byte[] decoded, long[] chunkCoord)
+    private byte[] PadOrValidateDecodedChunk(byte[] decoded, long[] chunkCoord, string storeKey)
     {
-        var expectedBytes = _chunkElementCount * Metadata.DataType.ElementSize;
-        var actualBytes   = decoded.Length;
-
-        if (actualBytes == expectedBytes)
+        if (decoded.Length == _fullChunkByteCount)
             return decoded;
 
-        // Truncated edge chunks: some implementations write only the valid portion
-        if (actualBytes < expectedBytes)
+        // Some writers store just the valid extent of a boundary chunk.
+        int elementSize = Metadata.DataType.ElementSize;
+        var boundaryShape = ComputeTruncatedChunkShape(chunkCoord);
+        long boundaryBytes = ComputeTotalElements(boundaryShape) * elementSize;
+        if (decoded.Length == boundaryBytes)
         {
-            int elementSize    = Metadata.DataType.ElementSize;
-            var padded         = BuildFillValueChunk();
-            var truncatedShape = ComputeTruncatedChunkShape(chunkCoord);
-            var expectedTruncatedBytes = ComputeTotalElements(truncatedShape) * elementSize;
-
-            if (actualBytes == (int)expectedTruncatedBytes)
-                ExpandTruncatedChunk(decoded, truncatedShape, padded, _chunkShapeLong, elementSize);
-            else
-                Array.Copy(decoded, 0, padded, 0, decoded.Length);  // unknown truncation — best effort
-
+            var padded = BuildFillValueChunk();
+            ExpandTruncatedChunk(decoded, boundaryShape, padded, _chunkShapeLong, elementSize);
             return padded;
         }
 
-        throw new InvalidOperationException(
-            $"Decoded chunk at {string.Join(",", chunkCoord)} has {actualBytes} bytes, " +
-            $"expected {expectedBytes} bytes. Chunk shape: [{string.Join(", ", _chunkShapeLong)}], " +
-            $"element size: {Metadata.DataType.ElementSize} bytes.");
+        string expected = boundaryBytes == _fullChunkByteCount ? $"{_fullChunkByteCount} bytes"
+            : $"{_fullChunkByteCount} bytes or {boundaryBytes} bytes for the array boundary";
+        throw new InvalidDataException(
+            $"Zarr chunk [{string.Join(", ", chunkCoord)}] at '{storeKey}' decoded to {decoded.Length} bytes. Expected {expected}.");
     }
 
     private async Task WriteChunkAsync(long[] chunkCoord, byte[] decodedData, CancellationToken ct)
@@ -1002,7 +1090,7 @@ public sealed class ZarrArray
         return shardCoord;
     }
 
-    private string BuildChunkKey(long[] chunkCoord)
+    internal string BuildChunkKey(long[] chunkCoord)
     {
         var sep = Metadata.ChunkKeySeparator;
         var coord = string.Join(sep, chunkCoord);
@@ -1030,9 +1118,36 @@ public sealed class ZarrArray
 
     private byte[] BuildFillValueChunk()
     {
-        return new byte[_chunkElementCount * Metadata.DataType.ElementSize];
-        // Fill value of 0 is used — a more complete implementation would
-        // deserialise the fill_value from ZarrJsonDocument and populate here.
+        var chunk = new byte[_fullChunkByteCount];
+        if (_fillElement != null)
+            FillChunk(chunk);
+        return chunk;
+    }
+
+    private void FillChunk(Span<byte> destination)
+    {
+        if (_fillElement == null)
+        {
+            destination.Clear();
+            return;
+        }
+        if (destination.IsEmpty)
+            return;
+        if (_fillElement.Length == 1)
+        {
+            destination.Fill(_fillElement[0]);
+            return;
+        }
+
+        // Copy the same native element across the buffer in progressively larger spans.
+        _fillElement.AsSpan().CopyTo(destination);
+        int filled = _fillElement.Length;
+        while (filled < destination.Length)
+        {
+            int count = Math.Min(filled, destination.Length - filled);
+            destination[..count].CopyTo(destination[filled..]);
+            filled += count;
+        }
     }
 
     // -------------------------------------------------------------------------

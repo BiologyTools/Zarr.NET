@@ -18,6 +18,7 @@ public sealed class ZarrArrayMetadata
     public CodecInfo[]   Codecs            { get; }
     public string[]?     DimensionNames    { get; }
     public JsonElement?  RawAttributes     { get; }
+    public JsonElement?  FillValue         { get; }
     public int           ZarrVersion       { get; }   // 2 or 3 — drives chunk key format
 
     /// <summary>
@@ -26,6 +27,10 @@ public sealed class ZarrArrayMetadata
     /// actual data chunks are the inner chunks within each shard.
     /// </summary>
     public ShardingConfig? Sharding { get; internal set; }
+
+    internal bool HasDeclaredChunkKeySeparator { get; private init; }
+    internal bool HasUnsupportedV2Layout { get; private init; }
+    internal bool HasDefaultV3ChunkKeys { get; private init; }
 
     public int Rank => Shape.Length;
 
@@ -37,6 +42,7 @@ public sealed class ZarrArrayMetadata
         CodecInfo[]  codecs,
         string[]?    dimensionNames,
         JsonElement? rawAttributes,
+        JsonElement? fillValue,
         int          zarrVersion)
     {
         Shape             = shape;
@@ -46,6 +52,8 @@ public sealed class ZarrArrayMetadata
         Codecs            = codecs;
         DimensionNames    = dimensionNames;
         RawAttributes     = rawAttributes;
+        FillValue         = fillValue is { ValueKind: not (JsonValueKind.Null or JsonValueKind.Undefined) } value
+            ? value.Clone() : null;
         ZarrVersion       = zarrVersion;
     }
 
@@ -79,7 +87,11 @@ public sealed class ZarrArrayMetadata
             codecs,
             doc.DimensionNames,
             doc.Attributes,
-            zarrVersion: 3);
+            doc.FillValue,
+            zarrVersion: 3)
+        {
+            HasDefaultV3ChunkKeys = doc.ChunkKeyEncoding?.Name == "default" && separator == "/"
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -121,7 +133,13 @@ public sealed class ZarrArrayMetadata
             codecs,
             dimensionNames: null,   // v2 doesn't have dimension_names
             attributes,
-            zarrVersion: 2);
+            arrayDoc.FillValue,
+            zarrVersion: 2)
+        {
+            HasDeclaredChunkKeySeparator = arrayDoc.DimensionSeparator is not null,
+            HasUnsupportedV2Layout = arrayDoc.Order != "C" || arrayDoc.Filters is
+                { ValueKind: JsonValueKind.Array } filters && filters.GetArrayLength() > 0
+        };
     }
 
     // -------------------------------------------------------------------------

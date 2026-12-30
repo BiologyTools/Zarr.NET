@@ -115,14 +115,16 @@ public static class ShardReader
         if (indexEntry.Offset == EmptyMarker && indexEntry.NBytes == EmptyMarker)
             return null;
 
-        // Extract and decode the inner chunk bytes
-        var offset      = (int)indexEntry.Offset;
-        var nbytes      = (int)indexEntry.NBytes;
-        var compressed  = new byte[nbytes];
-        Array.Copy(shardBytes, offset, compressed, 0, nbytes);
+        // Index offsets are relative to the whole shard, but payloads cannot overlap the index.
+        bool indexAtStart = config.IndexLocation == ShardIndexLocation.Start;
+        ulong dataStart = indexAtStart ? (ulong)config.IndexEncodedSize : 0;
+        ulong dataEnd = (ulong)(indexAtStart ? shardBytes.Length : shardBytes.Length - config.IndexEncodedSize);
+        if (indexEntry.Offset < dataStart || indexEntry.Offset > dataEnd ||
+            indexEntry.NBytes > dataEnd - indexEntry.Offset)
+            throw new InvalidDataException("A Zarr inner chunk points outside the shard payload.");
 
-        var decoded = await config.InnerPipeline.DecodeAsync(compressed, ct).ConfigureAwait(false);
-        return decoded;
+        byte[] compressed = shardBytes.AsSpan((int)indexEntry.Offset, (int)indexEntry.NBytes).ToArray();
+        return await config.InnerPipeline.DecodeAsync(compressed, ct).ConfigureAwait(false);
     }
 
     // -------------------------------------------------------------------------
@@ -141,26 +143,14 @@ public static class ShardReader
         var entryCount      = config.TotalInnerChunks;
         var encodedIndexSize = config.IndexEncodedSize;
 
-        // Extract the encoded index bytes from the shard.
-        // The encoded size includes any overhead from index codecs (e.g. crc32c
-        // appends 4 bytes). We must slice exactly this many bytes so the codec
-        // pipeline receives the complete encoded payload.
-        byte[] encodedIndexBytes;
-        if (config.IndexLocation == ShardIndexLocation.End)
-        {
-            var indexStart = shardBytes.Length - encodedIndexSize;
-            encodedIndexBytes = new byte[encodedIndexSize];
-            Array.Copy(shardBytes, indexStart, encodedIndexBytes, 0, encodedIndexSize);
-        }
-        else // Start
-        {
-            encodedIndexBytes = new byte[encodedIndexSize];
-            Array.Copy(shardBytes, 0, encodedIndexBytes, 0, encodedIndexSize);
-        }
+        if ((uint)encodedIndexSize > (uint)shardBytes.Length)
+            throw new InvalidDataException("The Zarr shard index is truncated.");
 
-        // Decode through the index codec pipeline (handles crc32c + endianness)
-        var decodedIndex = await config.IndexPipeline.DecodeAsync(encodedIndexBytes, ct)
-            .ConfigureAwait(false);
+        int indexStart = config.IndexLocation == ShardIndexLocation.End ? shardBytes.Length - encodedIndexSize : 0;
+        byte[] encodedIndexBytes = shardBytes.AsSpan(indexStart, encodedIndexSize).ToArray();
+        var decodedIndex = await config.IndexPipeline.DecodeAsync(encodedIndexBytes, ct).ConfigureAwait(false);
+        if (decodedIndex.Length != (long)entryCount * 16)
+            throw new InvalidDataException("The decoded Zarr shard index has an unexpected length.");
 
         // Parse the (offset, nbytes) pairs
         var entries = new ShardIndexEntry[entryCount];

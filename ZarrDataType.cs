@@ -1,3 +1,6 @@
+using System.Globalization;
+using System.Text.Json;
+
 namespace ZarrNET;
 
 /// <summary>
@@ -79,6 +82,86 @@ public sealed class ZarrDataType
             "complex64"  => Complex(typeString, 8, componentSize: 4),
             "complex128" => Complex(typeString, 16, componentSize: 8),
             _ => throw new NotSupportedException($"Unsupported Zarr data type: '{typeString}'")
+        };
+    }
+
+    // Decoded chunks use host byte order, including each component of a complex value.
+    internal byte[] EncodeFillElement(JsonElement value) => TypeString switch
+    {
+        "bool" => [(byte)(ReadBooleanFillValue(value) ? 1 : 0)],
+        "int8" => [unchecked((byte)value.GetSByte())],
+        "uint8" => [value.GetByte()],
+        "int16" => BitConverter.GetBytes(value.GetInt16()),
+        "uint16" => BitConverter.GetBytes(value.GetUInt16()),
+        "int32" => BitConverter.GetBytes(value.GetInt32()),
+        "uint32" => BitConverter.GetBytes(value.GetUInt32()),
+        "int64" => BitConverter.GetBytes(value.GetInt64()),
+        "uint64" => BitConverter.GetBytes(value.GetUInt64()),
+        "float32" => BitConverter.GetBytes(ReadFloat32Bits(value)),
+        "float64" => BitConverter.GetBytes(ReadFloat64Bits(value)),
+        "complex64" or "complex128" => EncodeComplexFillElement(value),
+        _ => throw new NotSupportedException($"Unsupported Zarr fill data type '{TypeString}'.")
+    };
+
+    internal static bool ReadBooleanFillValue(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        // Existing stores can represent Boolean fill values as zero or one.
+        JsonValueKind.Number when value.TryGetByte(out byte number) && number <= 1 => number == 1,
+        _ => throw new FormatException("Expected a Boolean fill value.")
+    };
+
+    private byte[] EncodeComplexFillElement(JsonElement value)
+    {
+        // Older Zarr.NET exports wrote a scalar zero for complex arrays.
+        bool scalar = value.ValueKind == JsonValueKind.Number;
+        if (!scalar && (value.ValueKind != JsonValueKind.Array || value.GetArrayLength() != 2))
+            throw new FormatException("Expected the real and imaginary components of a complex fill value.");
+
+        var element = new byte[ElementSize];
+        if (ByteOrderElementSize == sizeof(float))
+        {
+            BitConverter.TryWriteBytes(element, ReadFloat32Bits(scalar ? value : value[0]));
+            if (!scalar)
+                BitConverter.TryWriteBytes(element.AsSpan(sizeof(float)), ReadFloat32Bits(value[1]));
+        }
+        else
+        {
+            BitConverter.TryWriteBytes(element, ReadFloat64Bits(scalar ? value : value[0]));
+            if (!scalar)
+                BitConverter.TryWriteBytes(element.AsSpan(sizeof(double)), ReadFloat64Bits(value[1]));
+        }
+        return element;
+    }
+
+    private static uint ReadFloat32Bits(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Number)
+            return BitConverter.SingleToUInt32Bits(value.GetSingle());
+        return value.GetString() switch
+        {
+            "Infinity" => 0x7f800000,
+            "-Infinity" => 0xff800000,
+            "NaN" => 0x7fc00000,
+            string hex when hex.StartsWith("0x", StringComparison.Ordinal) =>
+                uint.Parse(hex.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture),
+            _ => throw new FormatException("Expected a float32 fill value.")
+        };
+    }
+
+    private static ulong ReadFloat64Bits(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Number)
+            return BitConverter.DoubleToUInt64Bits(value.GetDouble());
+        return value.GetString() switch
+        {
+            "Infinity" => 0x7ff0000000000000,
+            "-Infinity" => 0xfff0000000000000,
+            "NaN" => 0x7ff8000000000000,
+            string hex when hex.StartsWith("0x", StringComparison.Ordinal) =>
+                ulong.Parse(hex.AsSpan(2), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture),
+            _ => throw new FormatException("Expected a float64 fill value.")
         };
     }
 

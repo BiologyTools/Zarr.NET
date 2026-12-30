@@ -30,6 +30,23 @@ public sealed class LocalFileSystemStore : IZarrStore, IDisposable
     // IZarrStore
     // -------------------------------------------------------------------------
 
+    public Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        ThrowIfDisposed();
+        IZarrStore.ValidateReadKey(key);
+        ct.ThrowIfCancellationRequested();
+        var fullPath = ResolveKey(key);
+        try
+        {
+            return Task.FromResult<Stream?>(new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                65536, FileOptions.Asynchronous | FileOptions.SequentialScan));
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Task.FromResult<Stream?>(null);
+        }
+    }
+
     public async Task<byte[]?> ReadAsync(string key, CancellationToken ct = default)
     {
         ThrowIfDisposed();
@@ -271,6 +288,18 @@ public sealed class LocalFileSystemStore : IZarrStore, IDisposable
             .ToList();
 
         return Task.FromResult<IReadOnlyList<string>>(allFiles);
+    }
+
+    public async Task<IReadOnlyList<string>?> TryListStoredKeysAsync(string prefix, CancellationToken ct = default)
+    {
+        try
+        {
+            return await ListAsync(prefix, ct).ConfigureAwait(false);
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     public Task DeleteAsync(string key, CancellationToken ct = default)

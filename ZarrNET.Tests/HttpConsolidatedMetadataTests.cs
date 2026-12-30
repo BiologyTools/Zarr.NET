@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text;
+using ZarrNET.Core.Zarr;
 using ZarrNET.Core.Zarr.Store;
 using Xunit;
 
@@ -43,6 +44,60 @@ public sealed class HttpConsolidatedMetadataTests
         Assert.Equal(new[] { "labels/nuclei/zarr.json", "labels/zarr.json" }, keys);
     }
 
+    [Fact]
+    public async Task ConvertArrayAsync_UsesChunkReadsWhenHttpListingOnlyContainsMetadata()
+    {
+        using var client = new HttpClient(new StaticResponseHandler(new Dictionary<string, string>
+        {
+            [".zmetadata"] = """{"zarr_consolidated_format":1,"metadata":{"0/.zarray":{}}}""",
+            [".zgroup"] = """{"zarr_format":2}""",
+            ["0/.zarray"] = """
+                {"zarr_format":2,"shape":[4],"chunks":[2],"dtype":"|u1","order":"C","fill_value":42,
+                 "dimension_separator":".","filters":null,"compressor":null}
+                """,
+            ["0/0"] = "AB"
+        }));
+        await using var source = new HttpZarrStore("https://example.test/convert-sparse.zarr", client);
+        using var workspace = new TestWorkspace();
+        await using var destination = new LocalFileSystemStore(workspace.Path);
+
+        Assert.Equal(new[] { "0/.zarray" }, await source.ListAsync("0"));
+        await ZarrV2ToV3Converter.ConvertArrayAsync(source, "0", destination, "converted");
+
+        Assert.False(await destination.ExistsAsync("converted/c/1"));
+        var root = await ZarrGroup.OpenRootAsync(destination);
+        var converted = await root.OpenArrayAsync("converted");
+        byte[] pixels = await converted.ReadRegionAsync([0], [4]);
+        Assert.Equal<byte>([65, 66, 42, 42], pixels);
+    }
+
+    [Fact]
+    public async Task EstimateOmeImageBytesAsync_ReturnsUnknownWhenHttpCanOnlyListMetadata()
+    {
+        using var client = new HttpClient(new StaticResponseHandler(new Dictionary<string, string>
+        {
+            [".zmetadata"] = """{"zarr_consolidated_format":1,"metadata":{"0/.zarray":{}}}""",
+            [".zgroup"] = """{"zarr_format":2}""",
+            [".zattrs"] = """
+                {"multiscales":[{"version":"0.4","axes":[{"name":"y","type":"space"},{"name":"x","type":"space"}],
+                 "datasets":[{"path":"0","coordinateTransformations":[{"type":"scale","scale":[1,1]}]}]}]}
+                """,
+            ["0/.zarray"] = """
+                {"zarr_format":2,"shape":[1,4],"chunks":[1,2],"dtype":"|u1","order":"C","fill_value":42,
+                 "dimension_separator":".","filters":null,"compressor":null}
+                """,
+            ["0/0.0"] = "AB"
+        }));
+        await using var source = new HttpZarrStore("https://example.test/estimate-sparse.zarr", client);
+        using var workspace = new TestWorkspace();
+        await using var destination = new LocalFileSystemStore(workspace.Path);
+
+        Assert.Null(await ZarrV2ToV3Converter.EstimateOmeImageBytesAsync(source));
+        await ZarrV2ToV3Converter.ConvertOmeImageAsync(source, destination);
+        Assert.True(await destination.ExistsAsync("0/c/0/0"));
+        Assert.False(await destination.ExistsAsync("0/c/0/1"));
+    }
+
     private sealed class StaticResponseHandler : HttpMessageHandler
     {
         private readonly IReadOnlyDictionary<string, string> _responses;
@@ -51,14 +106,13 @@ public sealed class HttpConsolidatedMetadataTests
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            var requestUrl = request.RequestUri?.AbsoluteUri
-                ?? throw new InvalidOperationException("The test request has no URL.");
-            var found = _responses.FirstOrDefault(pair => requestUrl.EndsWith(pair.Key, StringComparison.Ordinal));
-            var response = found.Key is null
+            var uri = request.RequestUri ?? throw new InvalidOperationException("The test request has no URL.");
+            var key = string.Concat(uri.Segments.Skip(2));
+            var response = !_responses.TryGetValue(key, out string? payload)
                 ? new HttpResponseMessage(HttpStatusCode.NotFound)
                 : new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent(found.Value, Encoding.UTF8, "application/json")
+                    Content = new StringContent(payload, Encoding.UTF8, "application/json")
                 };
             return Task.FromResult(response);
         }

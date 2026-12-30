@@ -15,7 +15,7 @@ namespace ZarrNET;
 ///
 /// Blosc1 frame layout:
 ///   [16-byte header]
-///   [bstarts table: nblocks x int32] -- byte offsets of each block from the start of block data
+///   [bstarts table: nblocks x int32] -- absolute byte offsets of each block
 ///   [block data -- nblocks contiguous compressed/raw blocks]
 ///
 /// Shuffle is applied per-block before compression, so unshuffle must also be per-block.
@@ -68,7 +68,7 @@ public sealed class BloscCodec : IZarrCodec
         var header = ParseFrameHeader(input);
         var output = new byte[header.UncompressedBytes];
 
-        DecompressBlocks(input, header, output);
+        DecompressBlocks(input.AsSpan(0, header.CompressedBytes), header, output);
 
         return Task.FromResult(output);
     }
@@ -77,11 +77,19 @@ public sealed class BloscCodec : IZarrCodec
     {
         ct.ThrowIfCancellationRequested();
 
-        var blockSize  = ResolveBlockSize(_blocksize, input.Length);
-        var blockCount = (input.Length + blockSize - 1) / blockSize;
-        var frame      = CompressAndWriteFrame(input, blockSize, blockCount);
+        if (_shuffle == BloscShuffle.BitShuffle)
+            throw new NotSupportedException("Blosc bit-shuffle encoding is not supported.");
 
-        return Task.FromResult(frame);
+        int blockSize = ResolveBlockSize(_blocksize, input.Length);
+        if (_clevel == 0 || input.Length == 0 || _typesize > byte.MaxValue ||
+            (_shuffle != BloscShuffle.None && input.Length % _typesize != 0))
+            return Task.FromResult(WriteRawFrame(input, blockSize));
+
+        if (_shuffle != BloscShuffle.None)
+            blockSize = Math.Max(_typesize, blockSize - blockSize % _typesize);
+        int blockCount = (input.Length - 1) / blockSize + 1;
+        byte[] frame = CompressAndWriteFrame(input, blockSize, blockCount, ct);
+        return Task.FromResult(frame.Length - 16 < input.Length ? frame : WriteRawFrame(input, blockSize));
     }
 
     // -------------------------------------------------------------------------
@@ -95,7 +103,6 @@ public sealed class BloscCodec : IZarrCodec
     {
         public BloscInternalCodec InternalCodec     { get; init; }  // flags bits 5-7
         public BloscShuffle       Shuffle           { get; init; }  // flags bits 0,2
-        public bool               DoSplit           { get; init; }  // flags bit 4 (0x10): BLOSC_DOSPLIT — when SET blocks ARE split into TypeSize streams
         public bool               IsMemcpy          { get; init; }  // flags bit 1 (0x02): raw copy, no bstarts
         public int                TypeSize          { get; init; }  // byte 3
         public int                UncompressedBytes { get; init; }  // bytes 4-7
@@ -120,16 +127,40 @@ public sealed class BloscCodec : IZarrCodec
         var byteShuffle = (flags & 0x01) != 0;
         var isMemcpy    = (flags & 0x02) != 0;
         var bitShuffle  = (flags & 0x04) != 0;
-        var doSplit     = (flags & 0x10) != 0;   // BLOSC_DOSPLIT: SET = blocks ARE split into TypeSize streams
         var internalId  = (BloscInternalCodec)((flags >> 5) & 0x07);
 
         var shuffle = bitShuffle  ? BloscShuffle.BitShuffle
                     : byteShuffle ? BloscShuffle.ByteShuffle
                                   : BloscShuffle.None;
 
-        var blockCount = blockSize > 0
-            ? (uncompressedBytes + blockSize - 1) / blockSize
-            : 0;
+        if (compressedBytes < 16)
+            throw new InvalidDataException($"Invalid Blosc frame length {compressedBytes}.");
+        if (compressedBytes > frame.Length)
+            throw new InvalidDataException(
+                $"Truncated Blosc frame. The header declares {compressedBytes} bytes, but only {frame.Length} are available.");
+        if (uncompressedBytes < 0 || uncompressedBytes > Array.MaxLength ||
+            (uncompressedBytes > 0 && blockSize <= 0))
+            throw new InvalidDataException("Invalid Blosc uncompressed size or block size.");
+
+        int blockCount = uncompressedBytes == 0 ? 0 : (uncompressedBytes - 1) / blockSize + 1;
+        if (isMemcpy)
+        {
+            if (compressedBytes - 16 != uncompressedBytes)
+                throw new InvalidDataException("The Blosc raw frame length does not match its uncompressed size.");
+        }
+        else
+        {
+            if (blockCount > (compressedBytes - 16) / 4)
+                throw new InvalidDataException("The Blosc block offset table is truncated.");
+
+            int blockDataStart = 16 + blockCount * 4;
+            for (int i = 0; i < blockCount; i++)
+            {
+                int offset = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(16 + i * 4, 4));
+                if (offset < blockDataStart || offset > compressedBytes - 4)
+                    throw new InvalidDataException($"Invalid Blosc offset for block {i}.");
+            }
+        }
 
         if (internalId == BloscInternalCodec.BloscLZ)
             throw new NotSupportedException(
@@ -145,7 +176,6 @@ public sealed class BloscCodec : IZarrCodec
         {
             InternalCodec     = internalId,
             Shuffle           = shuffle,
-            DoSplit           = doSplit,
             IsMemcpy          = isMemcpy,
             TypeSize          = typeSize,
             UncompressedBytes = uncompressedBytes,
@@ -164,10 +194,8 @@ public sealed class BloscCodec : IZarrCodec
     ///
     /// bstarts[j] is an absolute frame offset pointing to the first compressed stream of block j.
     ///
-    /// Each block may contain 1 or typesize compressed streams depending on the DOSPLIT flag:
-    ///   DOSPLIT set   → typesize streams per block, each (blockSize / typeSize) bytes uncompressed
-    ///                   (this is the default when shuffle is active)
-    ///   DOSPLIT clear → 1 stream per block (blockSize bytes uncompressed)
+    /// Each block may contain one stream or up to typesize streams. The frame flag is
+    /// advisory here because earlier ZarrNET releases wrote the opposite split bit.
     ///
     /// Stream layout at each bstart position:
     ///   [int32 csize][csize bytes of compressed data]
@@ -175,153 +203,93 @@ public sealed class BloscCodec : IZarrCodec
     ///
     /// The MEMCPY flag means the entire chunk is a raw copy — no bstarts, no csize prefixes.
     /// </summary>
-    private static void DecompressBlocks(byte[] frame, BloscFrameHeader header, byte[] output)
+    private static void DecompressBlocks(ReadOnlySpan<byte> frame, BloscFrameHeader header, byte[] output)
     {
         if (header.IsMemcpy)
         {
-            // Memcpy chunks have no bstarts table — raw data starts immediately after the 16-byte header.
-            frame.AsSpan(16, header.UncompressedBytes).CopyTo(output);
+            // Memcpy chunks have no bstarts table. Raw data starts after the header.
+            frame.Slice(16, header.UncompressedBytes).CopyTo(output);
             return;
         }
 
-        var nblocks    = header.BlockCount;
-
-        // c-blosc splits a block into TypeSize streams when shuffle is active and TypeSize > 1.
-        // Many Blosc frames in the wild split whenever shuffle is active and TypeSize > 1,
-        // even when the DOSPLIT bit is absent or inconsistent. The safest behavior for
-        // compatibility is to infer split mode from shuffle + TypeSize and ignore the bit.
-        var shouldSplit = header.Shuffle != BloscShuffle.None
-                       && header.TypeSize > 1;
-        var nSplits    = shouldSplit ? header.TypeSize : 1;
-        var bstartsBase = 16;
-
-        for (int blockIdx = 0; blockIdx < nblocks; blockIdx++)
+        int nSplits = header.TypeSize;
+        for (int blockIdx = 0; blockIdx < header.BlockCount; blockIdx++)
         {
-            var bstart = BinaryPrimitives.ReadInt32LittleEndian(
-                             frame.AsSpan(bstartsBase + blockIdx * 4, 4));
+            int bstart = BinaryPrimitives.ReadInt32LittleEndian(frame.Slice(16 + blockIdx * 4, 4));
+            int outputOffset = blockIdx * header.BlockSize;
+            int outputLength = Math.Min(header.BlockSize, header.UncompressedBytes - outputOffset);
 
-            var isLastBlock           = blockIdx == nblocks - 1;
-            var uncompressedBlockSize = isLastBlock
-                ? header.UncompressedBytes - blockIdx * header.BlockSize
-                : header.BlockSize;
-
-            var outputOffset = blockIdx * header.BlockSize;
-
-            // Parallel compression can write blocks in a different order from their indices.
+            // Parallel encoders can store blocks in a different order from their table indices.
             int nextBstart = frame.Length;
-            for (int i = 0; i < nblocks; i++)
+            for (int i = 0; i < header.BlockCount; i++)
             {
-                int candidate = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(bstartsBase + i * 4, 4));
+                int candidate = BinaryPrimitives.ReadInt32LittleEndian(frame.Slice(16 + i * 4, 4));
                 if (candidate > bstart && candidate < nextBstart)
                     nextBstart = candidate;
             }
 
-            DecompressBlockSplits(
-                frame, header, bstart, nextBstart, nSplits, uncompressedBlockSize,
-                output.AsSpan(outputOffset, uncompressedBlockSize));
+            DecompressBlockSplits(frame.Slice(bstart, nextBstart - bstart),
+                header, nSplits, output.AsSpan(outputOffset, outputLength));
         }
     }
 
-    /// <summary>
-    /// Decompresses the nSplits streams for a single block starting at bstart,
-    /// then unshuffles the assembled result into outputBlock.
-    /// </summary>
     private static void DecompressBlockSplits(
-        byte[]             frame,
-        BloscFrameHeader   header,
-        int                bstart,
-        int                blockEnd,
-        int                nSplits,
-        int                uncompressedBlockSize,
-        Span<byte>         outputBlock)
+        ReadOnlySpan<byte> block, BloscFrameHeader header, int nSplits, Span<byte> outputBlock)
     {
-        var firstCsize = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(bstart, 4));
-        var firstStreamEnd = bstart + 4 + firstCsize;
+        if (block.Length < 4)
+            throw new InvalidDataException("A Blosc block is missing its first stream length.");
 
-        if (firstStreamEnd == blockEnd)
+        int firstCsize = BinaryPrimitives.ReadInt32LittleEndian(block);
+        if (nSplits == 1 || firstCsize == block.Length - 4)
         {
-            // The block is stored as a single compressed stream.
-            DecompressStream(header.InternalCodec, frame, bstart, outputBlock);
+            DecompressStream(header.InternalCodec, block, 0, outputBlock);
             ApplyUnshuffle(outputBlock, header.TypeSize, header.Shuffle);
             return;
         }
 
-        if (nSplits == 1)
-        {
-            // No split — single stream directly into output, then unshuffle in-place.
-            DecompressStream(header.InternalCodec, frame, bstart, outputBlock);
-            ApplyUnshuffle(outputBlock, header.TypeSize, header.Shuffle);
-            return;
-        }
-
-        // Split mode: typesize streams, each covering one byte-position of the shuffled block.
-        // Blosc's byte-shuffle layout assigns the remainder bytes to the FIRST splits, not the last.
-        // The concatenation of all splits is the shuffled form.
-        var baseSplitSize = uncompressedBlockSize / nSplits;
-        var remainder     = uncompressedBlockSize % nSplits;
-        var shuffledBuf   = new byte[uncompressedBlockSize];
-        var streamOffset  = bstart;
-        var splitOffset   = 0;
-
+        // Extra bytes from an uneven split belong to the first streams.
+        int baseSplitSize = outputBlock.Length / nSplits;
+        int remainder = outputBlock.Length % nSplits;
+        var shuffled = new byte[outputBlock.Length];
+        int streamOffset = 0;
+        int splitOffset = 0;
         for (int splitIdx = 0; splitIdx < nSplits; splitIdx++)
         {
-            var thisSplitSize = baseSplitSize + (splitIdx < remainder ? 1 : 0);
-            var splitSpan     = shuffledBuf.AsSpan(splitOffset, thisSplitSize);
-            streamOffset      = DecompressStream(header.InternalCodec, frame, streamOffset, splitSpan);
-            splitOffset      += thisSplitSize;
+            int splitSize = baseSplitSize + (splitIdx < remainder ? 1 : 0);
+            streamOffset = DecompressStream(header.InternalCodec, block, streamOffset, shuffled.AsSpan(splitOffset, splitSize));
+            splitOffset += splitSize;
         }
 
-        ApplyUnshuffle(shuffledBuf.AsSpan(), header.TypeSize, header.Shuffle);
-        shuffledBuf.AsSpan().CopyTo(outputBlock);
+        ApplyUnshuffle(shuffled.AsSpan(), header.TypeSize, header.Shuffle);
+        shuffled.AsSpan().CopyTo(outputBlock);
     }
 
     /// <summary>
-    /// Reads [int32 csize][csize bytes] from frame at offset, decompresses into dest.
-    /// Returns the frame offset immediately after this stream (start of the next stream).
-    /// csize == 0 → stream is all zeros, no data bytes, dest is zero-filled.
+    /// Decodes one length-prefixed stream and returns the offset immediately after it.
+    /// A zero-length stream represents zero-filled pixels.
     /// </summary>
     private static int DecompressStream(
-        BloscInternalCodec codec,
-        byte[]             frame,
-        int                streamOffset,
-        Span<byte>         dest)
+        BloscInternalCodec codec, ReadOnlySpan<byte> block, int streamOffset, Span<byte> dest)
     {
-        var csize = 0;
-        try
-        {
-            csize = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(streamOffset, 4));
-            streamOffset += 4;
-        }
-        catch (Exception e)
-        {
-            if(streamOffset == frame.Length)
-            {
-                //We are at the end of the array, which means this block is all zeros (csize == 0) and there are no data bytes following. This is a valid case, so we can just return here.
-                return 0;
-            }
-            Console.WriteLine(e.Message);
-        }
-        
+        if (streamOffset > block.Length - 4)
+            throw new InvalidDataException("A Blosc stream is missing its length.");
+
+        int csize = BinaryPrimitives.ReadInt32LittleEndian(block[streamOffset..]);
+        streamOffset += 4;
+        if (csize < 0 || csize > block.Length - streamOffset)
+            throw new InvalidDataException($"Invalid Blosc stream length {csize} for the remaining block data.");
 
         if (csize == 0)
         {
-            // All-zero stream — dest already zero-initialised by array allocation.
             dest.Clear();
-            return streamOffset;   // no data bytes follow
+            return streamOffset;
         }
 
-        // If the stored size is >= the uncompressed size the block could not be
-        // compressed and was stored raw. We copy exactly dest.Length bytes from it.
-        // The check must be >= rather than == because some encoders pad or align
-        // incompressible blocks, producing a csize that is larger than dest.Length.
+        // Raw streams can have padding after the uncompressed data.
         if (csize >= dest.Length)
-        {
-            frame.AsSpan(streamOffset, dest.Length).CopyTo(dest);
-        }
+            block.Slice(streamOffset, dest.Length).CopyTo(dest);
         else
-        {
-            DecompressBlock(codec, frame.AsSpan(streamOffset, csize), dest);
-        }
+            DecompressBlock(codec, block.Slice(streamOffset, csize), dest);
 
         return streamOffset + csize;
     }
@@ -360,7 +328,7 @@ public sealed class BloscCodec : IZarrCodec
         // is the correct fill value. A negative return signals actual decompression failure.
         var decoded = LZ4Codec.Decode(compressed, output);
         if (decoded < 0)
-            Console.WriteLine($"LZ4 decompression failed (codec returned {decoded}). " +
+            throw new InvalidDataException($"LZ4 decompression failed (codec returned {decoded}). " +
                 $"Compressed size: {compressed.Length}, expected output: {output.Length} bytes.");
     }
 
@@ -369,11 +337,16 @@ public sealed class BloscCodec : IZarrCodec
         // Same contract as DecompressLz4Block: partial fill is legitimate,
         // only a negative return indicates actual decompression failure.
         using var decompressor = new Decompressor();
-        var decoded = decompressor.Unwrap(compressed, output);
-        if (decoded < 0)
-            throw new InvalidDataException(
-                $"Zstd decompression failed (codec returned {decoded}). " +
-                $"Compressed size: {compressed.Length}, expected output: {output.Length} bytes.");
+        try
+        {
+            var decoded = decompressor.Unwrap(compressed, output);
+            if (decoded < 0)
+                throw new InvalidDataException($"Zstd decompression failed (codec returned {decoded}).");
+        }
+        catch (ZstdException ex)
+        {
+            throw new InvalidDataException("Zstd decompression failed in a Blosc stream.", ex);
+        }
     }
 
     private static void DecompressZlibBlock(ReadOnlySpan<byte> compressed, Span<byte> output)
@@ -519,67 +492,25 @@ public sealed class BloscCodec : IZarrCodec
     // Block compression + frame writing (for encode)
     // -------------------------------------------------------------------------
 
-    private byte[] CompressAndWriteFrame(byte[] input, int blockSize, int blockCount)
+    private byte[] CompressAndWriteFrame(byte[] input, int blockSize, int blockCount, CancellationToken ct)
     {
-        var nSplits          = _shuffle == BloscShuffle.None ? 1 : _typesize;
         var compressedBlocks = new byte[blockCount][];
 
         for (int blockIdx = 0; blockIdx < blockCount; blockIdx++)
         {
-            var isLastBlock = blockIdx == blockCount - 1;
-            var blockStart  = blockIdx * blockSize;
-            var blockLength = isLastBlock ? input.Length - blockStart : blockSize;
-            var blockSpan   = input.AsSpan(blockStart, blockLength);
-
-            compressedBlocks[blockIdx] = CompressBlockToStreams(blockSpan, nSplits);
+            ct.ThrowIfCancellationRequested();
+            int blockStart = blockIdx * blockSize;
+            int blockLength = Math.Min(blockSize, input.Length - blockStart);
+            var block = input.AsSpan(blockStart, blockLength);
+            var shuffled = _shuffle == BloscShuffle.None ? block.ToArray() : ApplyShuffle(block, _typesize);
+            byte[] compressed = CompressBlock(shuffled, shuffled.Length);
+            var stream = new byte[4 + compressed.Length];
+            BinaryPrimitives.WriteInt32LittleEndian(stream, compressed.Length);
+            compressed.CopyTo(stream, 4);
+            compressedBlocks[blockIdx] = stream;
         }
 
         return WriteFrame(compressedBlocks, input.Length, blockSize);
-    }
-
-    /// <summary>
-    /// Shuffles the block then compresses it as nSplits independent streams,
-    /// each prefixed by its int32 csize. Returns all streams concatenated.
-    /// </summary>
-    private byte[] CompressBlockToStreams(ReadOnlySpan<byte> block, int nSplits)
-    {
-        var shuffled  = _shuffle == BloscShuffle.None
-            ? block.ToArray()
-            : ApplyShuffle(block, _typesize);
-
-        if (nSplits == 1)
-        {
-            var compressed = CompressBlock(shuffled, shuffled.Length);
-            var stream     = new byte[4 + compressed.Length];
-            BinaryPrimitives.WriteInt32LittleEndian(stream.AsSpan(0, 4), compressed.Length);
-            compressed.CopyTo(stream, 4);
-            return stream;
-        }
-
-        // Split into nSplits segments and compress each independently.
-        // Blosc's byte-shuffle layout assigns the remainder bytes to the FIRST splits.
-        var baseSplitSize = shuffled.Length / nSplits;
-        var remainder     = shuffled.Length % nSplits;
-        var streamParts   = new byte[nSplits][];
-        var splitOffset   = 0;
-
-        for (int splitIdx = 0; splitIdx < nSplits; splitIdx++)
-        {
-            var thisSplitSize = baseSplitSize + (splitIdx < remainder ? 1 : 0);
-            var segment       = shuffled.AsSpan(splitOffset, thisSplitSize).ToArray();
-            var compressed    = CompressBlock(segment, thisSplitSize);
-            var part          = new byte[4 + compressed.Length];
-            BinaryPrimitives.WriteInt32LittleEndian(part.AsSpan(0, 4), compressed.Length);
-            compressed.CopyTo(part, 4);
-            streamParts[splitIdx] = part;
-            splitOffset += thisSplitSize;
-        }
-
-        var totalSize = streamParts.Sum(p => p.Length);
-        var result    = new byte[totalSize];
-        var pos       = 0;
-        foreach (var part in streamParts) { part.CopyTo(result, pos); pos += part.Length; }
-        return result;
     }
 
     private byte[] CompressBlock(byte[] input, int uncompressedSize)
@@ -627,8 +558,8 @@ public sealed class BloscCodec : IZarrCodec
     // -------------------------------------------------------------------------
 
     /// <summary>
-    /// Writes the Blosc1 frame. compressedBlocks[j] already contains the complete stream bytes
-    /// for block j (csize-prefixed splits concatenated by CompressBlockToStreams).
+    /// Writes the Blosc1 frame. compressedBlocks[j] contains the length-prefixed stream
+    /// for block j.
     /// bstarts[j] is the absolute frame offset to the start of block j's stream data.
     /// </summary>
     private byte[] WriteFrame(byte[][] compressedBlocks, int uncompressedBytes, int blockSize)
@@ -639,14 +570,7 @@ public sealed class BloscCodec : IZarrCodec
 
         var frame = new byte[totalFrameSize];
 
-        frame[0] = 0x01;
-        frame[1] = 0x01;
-        frame[2] = BuildFlagsField();
-        frame[3] = (byte)Math.Min(255, _typesize);
-
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4),  uncompressedBytes);
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(8),  blockSize);
-        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(12), totalFrameSize);
+        WriteHeader(frame, uncompressedBytes, blockSize, memcpy: false);
 
         var bstartsBase = 16;
         var writePos    = bstartsBase + nblocks * 4;  // ntbytes starts here, matching c-blosc
@@ -664,19 +588,27 @@ public sealed class BloscCodec : IZarrCodec
         return frame;
     }
 
-    private byte BuildFlagsField()
+    private byte[] WriteRawFrame(byte[] input, int blockSize)
     {
-        var shuffleBits = _shuffle switch
-        {
-            BloscShuffle.ByteShuffle => (byte)0x01,
-            BloscShuffle.BitShuffle  => (byte)0x04,
-            _                        => (byte)0x00
-        };
-        // BLOSC_DOSPLIT (0x10): SET when blocks ARE split into typesize streams.
-        // Splitting applies when shuffle is active and typesize > 1.
-        var doSplitBit = (_shuffle != BloscShuffle.None && _typesize > 1) ? (byte)0x10 : (byte)0x00;
-        var codecBits  = (byte)(((int)_cname & 0x07) << 5);
-        return (byte)(shuffleBits | doSplitBit | codecBits);
+        var frame = new byte[16 + input.Length];
+        WriteHeader(frame, input.Length, Math.Max(1, blockSize), memcpy: true);
+        input.CopyTo(frame, 16);
+        return frame;
+    }
+
+    private void WriteHeader(byte[] frame, int uncompressedBytes, int blockSize, bool memcpy)
+    {
+        const byte noSplit = 0x10; // We write one stream per block.
+        byte filterBits = memcpy ? (byte)0x02 : _shuffle == BloscShuffle.ByteShuffle ? (byte)0x01 : (byte)0x00;
+        var codecBits = (byte)(((int)_cname & 0x07) << 5);
+        frame[0] = 2; // c-blosc format version.
+        frame[1] = 1; // Inner compressor format version.
+        frame[2] = (byte)(noSplit | filterBits | codecBits);
+        frame[3] = (byte)Math.Min(byte.MaxValue, _typesize);
+
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(4), uncompressedBytes);
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(8), blockSize);
+        BinaryPrimitives.WriteInt32LittleEndian(frame.AsSpan(12), frame.Length);
     }
 
     // -------------------------------------------------------------------------
