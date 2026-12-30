@@ -138,6 +138,10 @@ public sealed class BloscCodec : IZarrCodec
         var blockSize         = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(8,  4));
         var compressedBytes   = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(12, 4));
 
+        if (compressedBytes > frame.Length)
+            throw new InvalidDataException(
+                $"Truncated Blosc frame. The header declares {compressedBytes} bytes, but only {frame.Length} are available.");
+
         var byteShuffle = (flags & 0x01) != 0;
         var isMemcpy    = (flags & 0x02) != 0;
         var bitShuffle  = (flags & 0x04) != 0;
@@ -240,13 +244,15 @@ public sealed class BloscCodec : IZarrCodec
                     throw new InvalidDataException("Missing Blosc stream length.");
                 int stored = BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(position));
                 position += 4;
-                if (stored < 0 || stored > frame.Length - position || (stored == 0) != (size == 0))
+                if (stored < 0 || stored > frame.Length - position || (size == 0 && stored != 0))
                     throw new InvalidDataException("Invalid Blosc stream length.");
 
                 if (output != null)
                 {
                     var dest = output.AsSpan(start + written, size);
-                    if (stored == size)
+                    if (stored == 0)
+                        dest.Clear();
+                    else if (stored == size)
                         frame.AsSpan(position, stored).CopyTo(dest);
                     else
                         DecompressBlock(header, frame, position, stored, dest);

@@ -63,14 +63,29 @@ public class BioImageDescriptor
 /// </summary>
 public class ResolutionLevelDescriptor
 {
-    public int    SizeX      { get; }
-    public int    SizeY      { get; }
-    /// <summary>Downsample factor relative to level 0. Level 0 = 1.0.</summary>
-    public double Downsample { get; }
+    public int    SizeX       { get; }
+    public int    SizeY       { get; }
+    /// <summary>Horizontal downsample factor relative to level 0. Level 0 = 1.0.</summary>
+    public double DownsampleX { get; }
+    /// <summary>Vertical downsample factor relative to level 0. Level 0 = 1.0.</summary>
+    public double DownsampleY { get; }
+    /// <summary>
+    /// Legacy uniform downsample value. Prefer <see cref="DownsampleX"/> and
+    /// <see cref="DownsampleY"/> for pyramids whose level aspect ratios vary.
+    /// </summary>
+    public double Downsample => DownsampleX;
 
     public ResolutionLevelDescriptor(int sizeX, int sizeY, double downsample)
+        : this(sizeX, sizeY, downsample, downsample)
     {
-        SizeX = sizeX; SizeY = sizeY; Downsample = downsample;
+    }
+
+    public ResolutionLevelDescriptor(int sizeX, int sizeY, double downsampleX, double downsampleY)
+    {
+        SizeX = sizeX;
+        SizeY = sizeY;
+        DownsampleX = downsampleX;
+        DownsampleY = downsampleY;
     }
 }
 
@@ -300,8 +315,8 @@ public sealed class OmeZarrWriter : IAsyncDisposable
                     {
                         1.0, 1.0,
                         d.PhysicalSizeZ,
-                        d.PhysicalSizeY * lvl.Downsample,
-                        d.PhysicalSizeX * lvl.Downsample
+                        d.PhysicalSizeY * lvl.DownsampleY,
+                        d.PhysicalSizeX * lvl.DownsampleX
                     }
                 }
             }
@@ -378,7 +393,7 @@ public sealed class OmeZarrWriter : IAsyncDisposable
         await WriteJsonAsync(store, $"{levelIndex}/zarr.json", arrayDoc, ct).ConfigureAwait(false);
     }
 
-    private static object[] BuildArrayCodecs(ZarrCompression compression, int elementSize)
+    internal static object[] BuildArrayCodecs(ZarrCompression compression, int elementSize)
     {
         var bytesCodec = new
         {

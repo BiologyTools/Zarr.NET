@@ -18,9 +18,8 @@ HTTP/HTTPS remote storage support for reading OME-Zarr datasets from cloud stora
    - `OpenAsync(pathOrUrl)` now accepts both file paths and URLs
    - `OpenAsync(IZarrStore)` overload for custom stores
 
-2. **ZarrGroup.cs** - Gracefully handles stores without listing support
-   - `ListChildNamesAsync()` returns empty list for HTTP stores (listing not supported)
-   - Users must use explicit path navigation with HTTP datasets
+2. **ZarrGroup.cs** - Uses consolidated metadata for HTTP child discovery
+   - Without consolidated metadata, callers use explicit path navigation
 
 3. **README.md** - Updated documentation
    - Added remote access examples
@@ -46,7 +45,7 @@ var plane = await level.ReadPlaneAsync(t: 0, c: 0, z: 0);
 ## Supported Remote Storage
 
 ✅ **HTTP/HTTPS** - Any web server serving Zarr files  
-✅ **Amazon S3** - Public buckets or presigned URLs  
+✅ **Amazon S3** - Native SDK credentials, public buckets, or presigned URLs
 ✅ **Azure Blob Storage** - Public containers or SAS URLs  
 ✅ **Google Cloud Storage** - Public buckets  
 ✅ **IDR** - Image Data Resource (https://idr.openmicroscopy.org/)  
@@ -82,7 +81,7 @@ HttpZarrStore caches metadata files (.zarray, .zattrs, zarr.json) to avoid repea
 **Less Efficient:**
 - Large full-resolution reads over network
 - Non-chunk-aligned ROIs (multiple HTTP requests)
-- No parallel chunk downloading (yet)
+- Parallel chunk downloads are bounded by `ZarrArray.MaxParallelChunks` (default 2)
 
 **Best Practices:**
 1. Use lower resolution levels for preview/navigation
@@ -122,20 +121,20 @@ Console.WriteLine($"Loaded remote image: {image.Multiscales[0].Name}");
 
 ## Limitations
 
-1. **No listing support** - Must navigate via explicit child paths
-   - Can't use `ListChildNamesAsync()` to discover children
-   - Use `HasChildAsync("childName")` to check specific paths
-   - Future: .zmetadata consolidated metadata could enable listing
+1. **Listing requires consolidated metadata** - `ListChildNamesAsync()` discovers
+   children from v2 `.zmetadata` or v3 inline consolidated metadata
+   - Without either index, use `HasChildAsync("childName")` and explicit paths
 
 2. **Read-only** - No write support for HTTP stores
    - Write operations throw NotSupportedException
    - Use LocalFileSystemStore for writing
 
-3. **No parallel downloads** - Chunks read sequentially
-   - Future enhancement: parallel chunk fetching
+3. **Parallel downloads** - `ZarrArray.ReadRegionAsync` fetches chunks concurrently
+   - Pass `maxParallelChunks` to tune request fan-out for a specific read
 
-4. **No range requests** - Entire chunk files downloaded
-   - Future enhancement: HTTP range requests for partial chunks
+4. **Range requests** - `ReadRangeAsync` reads raw object byte ranges
+   - End-indexed v3 shards fetch the index suffix and requested inner chunk payload
+   - Start-indexed shards and standalone compressed chunks still require full-object reads
 
 5. **Authentication** - Requires custom HttpClient setup
    - No built-in OAuth/AWS credentials handling
@@ -145,18 +144,40 @@ Console.WriteLine($"Loaded remote image: {image.Multiscales[0].Name}");
 
 ### Planned
 - [x] Consolidated metadata (`.zmetadata` and v3 inline) support for listing
-- [ ] Parallel chunk downloading
-- [ ] HTTP range requests for partial chunks
-- [ ] AWS SDK integration (proper credentials, ListObjects)
-- [ ] Retry logic with exponential backoff
-- [ ] Progress reporting for large downloads
+- [x] Parallel chunk downloading through `ZarrArray.ReadRegionAsync`
+- [x] HTTP range requests for end-indexed sharded chunks and raw object ranges
+- [x] AWS SDK integration through `S3ZarrStore` (credentials and listing)
+- [x] Retry transient HTTP reads with exponential backoff
+- [x] Incremental progress reporting with `ReadWithProgressAsync`
 
 ### Possible
-- [ ] Local cache layer (disk-backed)
-- [ ] Prefetch hinting for known access patterns
-- [ ] Compression over the wire (Accept-Encoding)
-- [ ] CloudFront/CDN optimization
-- [ ] WebSocket streaming for real-time data
+- [x] Optional disk cache for raw chunk objects
+- [x] Prefetch known keys with `PrefetchAsync`
+- [x] Optional gzip, deflate, and Brotli transfer decoding with the default client
+- [x] Generic CDN transport settings (HTTP/2 preference, connection pooling, prefetch)
+- [x] Opt-in WebSocket change notifications and HTTP refresh for live datasets
+
+`HttpZarrStoreOptions` enables the optional disk cache, HTTP/2 preference, and
+transfer compression. The disk cache has no automatic expiry; use
+`InvalidateKey` when a source object changes. `WatchChangesAsync` accepts a
+caller-supplied `ws://` or `wss://` endpoint that sends JSON text messages such
+as `{"key":"0/c/0/0"}`. It invalidates that key and yields its name so the caller
+can re-read the new bytes over HTTP. This notification format is a library
+convention; it requires a server that emits those messages.
+
+```csharp
+var options = new HttpZarrStoreOptions
+{
+    DiskCacheDirectory = @"C:\zarr-cache",
+    PreferHttp2 = true,
+    EnableTransferCompression = true
+};
+await using var store = new HttpZarrStore("https://example.com/data.zarr", options);
+await store.PrefetchAsync(["0/c/0/0", "0/c/0/1"]);
+var progress = new Progress<HttpDownloadProgress>(item =>
+    Console.WriteLine($"{item.Key}: {item.BytesReceived} bytes"));
+byte[]? chunk = await store.ReadWithProgressAsync("0/c/0/2", progress);
+```
 
 ## Architecture Notes
 
@@ -165,14 +186,16 @@ The implementation maintains clean separation:
 ```
 OmeZarrReader
     ↓ (detects URL vs path)
-HttpZarrStore / LocalFileSystemStore
+HttpZarrStore / S3ZarrStore / LocalFileSystemStore
     ↓ (both implement IZarrStore)
 ZarrGroup, ZarrArray
     ↓ (no knowledge of HTTP vs local)
 OME-Zarr Nodes
 ```
 
-The HTTP layer is completely isolated in HttpZarrStore. All upper layers (ZarrGroup, ZarrArray, OME nodes) work identically whether the store is local or remote. This makes the code testable and allows easy addition of new store types (S3 SDK, Azure SDK, etc.) without touching the rest of the codebase.
+`HttpZarrStore` implements the same store API as local and S3 stores. It also
+implements the optional `IRangeReadableZarrStore` interface, which lets
+`ZarrArray` fetch end-indexed shard payloads without depending on HTTP details.
 
 ## Dependencies
 

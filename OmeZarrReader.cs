@@ -61,6 +61,17 @@ public sealed class OmeZarrReader : IAsyncDisposable, IDisposable
     /// </summary>
     public ZarrGroup RootGroup => _rootGroup;
 
+    /// <summary>
+    /// Opens a store-relative object, such as a sidecar, using the same store as this reader.
+    /// A missing key returns null. Dispose the returned stream before disposing this reader.
+    /// Pass cancellation to each stream read to cancel the transfer after opening the object.
+    /// </summary>
+    public Task<Stream?> OpenReadAsync(string key, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return _store.OpenReadAsync(key, ct);
+    }
+
     private OmeZarrReader(
         IZarrStore  store,
         bool        ownsStore,
