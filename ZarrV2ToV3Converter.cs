@@ -14,6 +14,97 @@ namespace ZarrNET;
 public static class ZarrV2ToV3Converter
 {
     /// <summary>
+    /// Converts a complete Zarr v2 group hierarchy to v3 in a fresh destination.
+    /// Group and array attributes are copied without changing their JSON values;
+    /// stored chunks are decoded and written with the portable v3 bytes pipeline.
+    /// The source store must provide a complete key listing. The root metadata is
+    /// published after all descendants have been copied.
+    /// </summary>
+    public static async Task ConvertHierarchyAsync(
+        IZarrStore sourceStore,
+        IZarrStore destinationStore,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sourceStore);
+        ArgumentNullException.ThrowIfNull(destinationStore);
+        if (await destinationStore.ExistsAsync("zarr.json", ct).ConfigureAwait(false) ||
+            await destinationStore.ExistsAsync(".zgroup", ct).ConfigureAwait(false))
+            throw new ArgumentException("Use a destination without an existing Zarr root.", nameof(destinationStore));
+
+        var rootBytes = await sourceStore.ReadAsync(".zgroup", ct).ConfigureAwait(false)
+            ?? throw new ArgumentException("The source must be a Zarr v2 group.", nameof(sourceStore));
+        if (ZarrV2GroupDocument.Parse(rootBytes).ZarrFormat != 2)
+            throw new InvalidDataException("The source root is not a Zarr v2 group.");
+
+        // List once so an unlistable store cannot silently produce an empty tree.
+        var keys = await sourceStore.ListAsync("", ct).ConfigureAwait(false);
+        if (!keys.Contains(".zgroup", StringComparer.Ordinal))
+            throw new NotSupportedException("A complete source key listing is required for hierarchy conversion.");
+        var groups = new HashSet<string>(StringComparer.Ordinal) { "" };
+        var arrays = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in keys)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (key == ".zgroup") continue;
+            if (key == ".zarray" || key == "zarr.json" || key.EndsWith("/zarr.json", StringComparison.Ordinal))
+                throw new NotSupportedException("The source must contain only Zarr v2 nodes.");
+            bool group = key.EndsWith("/.zgroup", StringComparison.Ordinal);
+            bool array = key.EndsWith("/.zarray", StringComparison.Ordinal);
+            if (!group && !array) continue;
+            string path = key[..^8];
+            ValidateNodePath(path);
+            if (group ? !groups.Add(path) : !arrays.Add(path))
+                throw new InvalidDataException($"Duplicate Zarr node '{path}'.");
+        }
+
+        foreach (string path in groups.Where(path => path.Length != 0).Concat(arrays))
+        {
+            if (groups.Contains(path) && arrays.Contains(path))
+                throw new InvalidDataException($"Zarr node '{path}' is both a group and an array.");
+            int slash = path.LastIndexOf('/');
+            string parent = slash < 0 ? "" : path[..slash];
+            if (!groups.Contains(parent))
+                throw new InvalidDataException($"Zarr node '{path}' has no parent group '{parent}'.");
+        }
+
+        var sourceRoot = await ZarrGroup.OpenRootAsync(sourceStore, ct).ConfigureAwait(false);
+        var groupMetadata = new List<(string Path, byte[] Metadata)>();
+        foreach (string path in groups.Where(path => path.Length != 0).OrderBy(path => path.Count(c => c == '/')).ThenBy(path => path, StringComparer.Ordinal))
+        {
+            byte[] bytes = await sourceStore.ReadAsync($"{path}/.zgroup", ct).ConfigureAwait(false)
+                ?? throw new FileNotFoundException($"Missing Zarr group '{path}'.");
+            if (ZarrV2GroupDocument.Parse(bytes).ZarrFormat != 2)
+                throw new InvalidDataException($"Group '{path}' is not Zarr v2.");
+            var group = await sourceRoot.OpenGroupAsync(path, ct).ConfigureAwait(false);
+            groupMetadata.Add((path, SerializeGroup(group.Metadata.RawAttributes)));
+        }
+
+        var arrayMetadata = new List<(string Path, ZarrArray Array, byte[] Metadata)>();
+        foreach (string path in arrays.OrderBy(path => path, StringComparer.Ordinal))
+        {
+            var array = await sourceRoot.OpenArrayAsync(path, ct).ConfigureAwait(false);
+            ValidateSourceArray(array, path);
+            arrayMetadata.Add((path, array,
+                SerializeArray(array.Metadata, array.Metadata.DimensionNames, array.Metadata.RawAttributes)));
+        }
+
+        foreach (var (path, metadata) in groupMetadata)
+            await destinationStore.WriteAsync($"{path}/zarr.json", metadata, ct).ConfigureAwait(false);
+        foreach (var (path, array, metadata) in arrayMetadata)
+            await CopyArrayAsync(array, destinationStore, path, metadata, report: null, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        await destinationStore.WriteAsync("zarr.json", SerializeGroup(sourceRoot.Metadata.RawAttributes), ct)
+            .ConfigureAwait(false);
+    }
+
+    private static void ValidateNodePath(string path)
+    {
+        IZarrStore.ValidateReadKey(path);
+        if (path.Split('/').Any(segment => segment is "zarr.json" or ".zgroup" or ".zarray" or ".zattrs" or ".zmetadata"))
+            throw new InvalidDataException($"Zarr node path '{path}' conflicts with a metadata key.");
+    }
+
+    /// <summary>
     /// Copies a v2 array into a v3 array at <paramref name="destinationArrayPath"/>.
     /// The destination must be an empty store or an existing v3 root group.
     /// Output chunks use little-endian bytes with the source logical shape and

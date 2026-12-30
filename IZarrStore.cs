@@ -8,6 +8,16 @@ public readonly record struct ZarrStoreWrite(
     string Key,
     ReadOnlyMemory<byte> Data);
 
+/// <summary>Bytes from an object's end and the full object length.</summary>
+public readonly record struct ZarrStoreSuffix(byte[] Bytes, long TotalLength);
+
+/// <summary>Optional raw byte-range capability for stores that support partial object reads.</summary>
+public interface IRangeReadableZarrStore
+{
+    Task<byte[]?> ReadRangeAsync(string key, long offset, int length, CancellationToken ct = default);
+    Task<ZarrStoreSuffix?> ReadSuffixAsync(string key, int length, CancellationToken ct = default);
+}
+
 /// <summary>
 /// Pure key/value store abstraction. Keys are forward-slash-separated paths
 /// relative to the store root (e.g. "0/0.0.0", "labels/nuclei/zarr.json").

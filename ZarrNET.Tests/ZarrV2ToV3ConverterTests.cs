@@ -10,6 +10,57 @@ namespace ZarrNET.Tests;
 public sealed class ZarrV2ToV3ConverterTests
 {
     [Fact]
+    public async Task ConvertHierarchyAsync_PreservesNestedGroupsArraysAndAttributes()
+    {
+        using var sourceWorkspace = new TestWorkspace();
+        using var destinationWorkspace = new TestWorkspace();
+        await using var sourceStore = new LocalFileSystemStore(sourceWorkspace.Path);
+        await using var destinationStore = new LocalFileSystemStore(destinationWorkspace.Path);
+        await sourceStore.WriteAsync(".zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync(".zattrs", Encoding.UTF8.GetBytes("""{"project":{"id":7}}"""));
+        await sourceStore.WriteAsync("sample/.zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("sample/.zattrs", Encoding.UTF8.GetBytes("""{"labels":["nuclei"]}"""));
+        await sourceStore.WriteAsync("sample/deep/.zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("sample/deep/.zattrs", Encoding.UTF8.GetBytes("""{"note":"kept"}"""));
+        await sourceStore.WriteAsync("sample/deep/pixels/.zarray", Encoding.UTF8.GetBytes("""
+            {"zarr_format":2,"shape":[4],"chunks":[2],"dtype":"|u1","order":"C",
+             "fill_value":9,"dimension_separator":".","filters":null,"compressor":null}
+            """));
+        await sourceStore.WriteAsync("sample/deep/pixels/.zattrs", Encoding.UTF8.GetBytes("""{"units":"counts"}"""));
+        await sourceStore.WriteAsync("sample/deep/pixels/0", [1, 2]);
+
+        await ZarrV2ToV3Converter.ConvertHierarchyAsync(sourceStore, destinationStore);
+
+        var root = await ZarrGroup.OpenRootAsync(destinationStore);
+        var sample = await root.OpenGroupAsync("sample");
+        var deep = await root.OpenGroupAsync("sample/deep");
+        var pixels = await root.OpenArrayAsync("sample/deep/pixels");
+        Assert.Equal(7, root.Metadata.RawAttributes!.Value.GetProperty("project").GetProperty("id").GetInt32());
+        Assert.Equal("nuclei", sample.Metadata.RawAttributes!.Value.GetProperty("labels")[0].GetString());
+        Assert.Equal("kept", deep.Metadata.RawAttributes!.Value.GetProperty("note").GetString());
+        Assert.Equal("counts", pixels.Metadata.RawAttributes!.Value.GetProperty("units").GetString());
+        byte[] decoded = await pixels.ReadRegionAsync([0], [4]);
+        Assert.Equal<byte>([1, 2, 9, 9], decoded);
+        Assert.Equal(["sample/deep/pixels/c/0"], await destinationStore.ListAsync("sample/deep/pixels/c"));
+        Assert.Equal(["sample"], await root.ListChildNamesAsync());
+    }
+
+    [Fact]
+    public async Task ConvertHierarchyAsync_RejectsMissingParentBeforePublishingRoot()
+    {
+        using var sourceWorkspace = new TestWorkspace();
+        using var destinationWorkspace = new TestWorkspace();
+        await using var sourceStore = new LocalFileSystemStore(sourceWorkspace.Path);
+        await using var destinationStore = new LocalFileSystemStore(destinationWorkspace.Path);
+        await sourceStore.WriteAsync(".zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+        await sourceStore.WriteAsync("missing/child/.zgroup", Encoding.UTF8.GetBytes("""{"zarr_format":2}"""));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            ZarrV2ToV3Converter.ConvertHierarchyAsync(sourceStore, destinationStore));
+        Assert.False(await destinationStore.ExistsAsync("zarr.json"));
+    }
+
+    [Fact]
     public async Task ConvertArrayAsync_CopiesDecodedV2ChunksIntoV3()
     {
         using var sourceWorkspace = new TestWorkspace();

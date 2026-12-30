@@ -127,6 +127,32 @@ public static class ShardReader
         return await config.InnerPipeline.DecodeAsync(compressed, ct).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Locates one inner chunk using only the encoded shard index. This allows
+    /// HTTP readers to fetch an index suffix and then just the needed payload.
+    /// </summary>
+    public static async Task<(long Offset, int Length)?> LocateInnerChunkAsync(
+        byte[] encodedIndex, long shardLength, long[] innerChunkCoord,
+        ShardingConfig config, CancellationToken ct = default)
+    {
+        if (encodedIndex.Length != config.IndexEncodedSize || shardLength < config.IndexEncodedSize)
+            throw new InvalidDataException("The Zarr shard index is truncated.");
+        byte[] decoded = await config.IndexPipeline.DecodeAsync(encodedIndex, ct).ConfigureAwait(false);
+        if (decoded.Length != (long)config.TotalInnerChunks * 16)
+            throw new InvalidDataException("The decoded Zarr shard index has an unexpected length.");
+        int position = checked(ComputeFlatInnerIndex(innerChunkCoord, config.InnerChunksPerShard) * 16);
+        ulong offset = BinaryPrimitives.ReadUInt64LittleEndian(decoded.AsSpan(position, 8));
+        ulong length = BinaryPrimitives.ReadUInt64LittleEndian(decoded.AsSpan(position + 8, 8));
+        if (offset == EmptyMarker && length == EmptyMarker) return null;
+        ulong dataStart = config.IndexLocation == ShardIndexLocation.Start ? (ulong)config.IndexEncodedSize : 0;
+        ulong dataEnd = (ulong)(config.IndexLocation == ShardIndexLocation.Start
+            ? shardLength : shardLength - config.IndexEncodedSize);
+        if (length == 0 || offset < dataStart || offset > dataEnd || length > dataEnd - offset ||
+            offset > long.MaxValue || length > int.MaxValue)
+            throw new InvalidDataException("A Zarr inner chunk points outside the shard payload.");
+        return ((long)offset, (int)length);
+    }
+
     // -------------------------------------------------------------------------
     // Index parsing
     // -------------------------------------------------------------------------

@@ -169,9 +169,10 @@ public sealed class VectorFieldTransformation
         for (var i = 0; i < coordinate.Length; i++)
         {
             var extent = _array.Metadata.Shape[_coordinateAxes[i]];
-            if (coordinate[i] < 0 || coordinate[i] > extent - 1)
+            if (coordinate[i] < -1e-9 || coordinate[i] > extent - 1 + 1e-9)
                 throw new ArgumentOutOfRangeException(nameof(coordinate),
                     $"Vector-field coordinate {coordinate[i]} is outside [0, {extent - 1}] for axis {i}.");
+            coordinate[i] = Math.Clamp(coordinate[i], 0, extent - 1);
             if (_interpolation.Equals("nearest", StringComparison.OrdinalIgnoreCase))
             {
                 lower[i] = upper[i] = (long)Math.Round(coordinate[i], MidpointRounding.AwayFromZero);
@@ -237,9 +238,10 @@ public sealed class VectorFieldTransformation
             }
 
             var extent = _array.Metadata.Shape[dimension];
-            if (coordinate[coordinateIndex] < 0 || coordinate[coordinateIndex] > extent - 1)
+            if (coordinate[coordinateIndex] < -1e-9 || coordinate[coordinateIndex] > extent - 1 + 1e-9)
                 throw new ArgumentOutOfRangeException(nameof(coordinate),
                     $"Vector-field coordinate {coordinate[coordinateIndex]} is outside [0, {extent - 1}] for axis {coordinateIndex}.");
+            coordinate[coordinateIndex] = Math.Clamp(coordinate[coordinateIndex], 0, extent - 1);
 
             var baseIndex = (long)Math.Floor(coordinate[coordinateIndex]);
             samples[coordinateIndex] = Enumerable.Range(-1, 4)

@@ -254,12 +254,15 @@ var output = await level.ResamplePhysicalRegionAsync(
     interpolation: ImageResamplingInterpolation.Linear);
 ```
 
-This supports rank-preserving inline closed-form transforms and nearest, linear,
-or cubic B-spline image interpolation. The overload accepting `reader.RootGroup`
-resolves array-backed affine/rotation matrices and direct `coordinates` or
+This supports inline closed-form transforms and nearest, linear, or cubic
+B-spline image interpolation. The overload accepting `reader.RootGroup`
+resolves array-backed affine/rotation matrices and nested `coordinates` or
 `displacements` vector fields. Vector fields use a numerical inverse solve for
-pull-based resampling; nested vector-field compositions and rank-changing
-projections are not yet supported.
+pull-based resampling. A `projectAxis` transform can create output axes at
+coordinate zero; output samples off that plane receive zero. For dropped axes,
+pass `droppedAxisSlice: (transform, axis) => coordinate` to choose a fixed slice
+in the transform's input coordinates. Dropped-axis projection uses that slice
+for every output pixel.
 
 Scene metadata can be parsed and used to map points across image groups:
 
@@ -533,7 +536,7 @@ for (int y = 0; y < height; y += tileSize)
 ## Limitations
 - **HTTP store listing** - `ListChildNamesAsync()` works for HTTP stores with v2 `.zmetadata` or v3 inline consolidated metadata. Stores without either still require explicit path navigation.
 - **Write support to HTTP** - Read-only for remote stores. Use LocalFileSystemStore for writing.
-- **Transform-aware image resampling** - Closed-form, rank-preserving transforms (including array-backed affine/rotation matrices) support nearest, linear, and cubic B-spline output grids. Direct vector fields use a numerical inverse solve; nested vector fields and rank-changing projections remain unsupported.
+- **Transform-aware image resampling** - Closed-form transforms and nested vector fields support nearest, linear, and cubic B-spline output grids. Projection axes can change the output rank; dropped axes require an explicit fixed-slice coordinate.
 
 ## Roadmap
 
@@ -546,7 +549,7 @@ for (int y = 0; y < height; y += tileSize)
 - [x] Parallel chunk reading for improved performance
 - [x] Automated baseline tests for writer/reader round-trips and coordinate transforms
 - [x] Zarr v2 → v3 array conversion utility
-- [ ] Recursive v2 → v3 hierarchy conversion with attributes and group metadata
+- [x] Recursive v2 → v3 hierarchy conversion with attributes and group metadata
 - [x] OME-Zarr 0.6 coordinate systems and standard multiscale transforms
 - [x] Closed-form 0.6 point transforms: affine, rotation, axis mapping, projection, sequences, by-dimension, and bijections
 - [x] Array-backed affine and rotation parameter matrices
@@ -555,8 +558,8 @@ for (int y = 0; y < height; y += tileSize)
 - [x] Transform-aware nearest/linear image resampling for rank-preserving closed-form transforms
 - [x] Array-backed affine/rotation matrix resampling
 - [x] Cubic B-spline image resampling
-- [ ] Validate and extend vector-field image resampling (nested compositions)
-- [ ] Rank-changing projection image resampling
+- [x] Validate and extend vector-field image resampling (nested compositions)
+- [x] Rank-changing projection image resampling with explicit fixed slices for dropped axes
 - [x] Scene metadata parsing and cross-image point transformation-graph traversal
 - [x] Consolidated metadata (`.zmetadata` and v3 inline) support for HTTP stores
 
@@ -575,9 +578,10 @@ dotnet test ZarrNET.Tests/ZarrNET.Tests.csproj
 
 ### Converting a Zarr v2 array to v3
 
-`ZarrV2ToV3Converter` copies decoded chunks into a portable v3 bytes pipeline.
-It currently converts one non-root array; converting an entire hierarchy,
-including group metadata and attributes, remains future work.
+`ZarrV2ToV3Converter.ConvertArrayAsync` copies one non-root array into a portable
+v3 bytes pipeline. `ConvertHierarchyAsync` converts a complete v2 group tree,
+including nested groups and JSON attributes, into a fresh v3 destination.
+The source store must support a complete key listing.
 
 ```csharp
 await ZarrV2ToV3Converter.ConvertArrayAsync(

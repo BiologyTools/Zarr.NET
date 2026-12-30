@@ -21,19 +21,26 @@ public enum ImageResamplingInterpolation
 /// </summary>
 public static class TransformResampler
 {
+    private sealed class OutsideProjectionPlaneException : Exception { }
+
     /// <summary>
     /// Reads <paramref name="source"/> into a physical output grid. Unlike
     /// <see cref="ResolutionLevelNode.ReadRegionAsync"/>, this produces a
     /// resampled grid for rotated, sheared, and axis-mapped coordinate systems.
-    /// The result retains the source data type and uses the source axes.
+    /// The result retains the source data type. For a projectAxis transform
+    /// that drops input axes, supply a coordinate for each dropped axis through
+    /// <paramref name="droppedAxisSlice"/>. Coordinates are in the transform's
+    /// input coordinate system, before the axis is dropped.
     /// </summary>
     public static async Task<RegionResult> ResamplePhysicalRegionAsync(
         this ResolutionLevelNode source,
         PhysicalROI physicalRegion,
         long[] outputShape,
         ImageResamplingInterpolation interpolation = ImageResamplingInterpolation.Linear,
-        CancellationToken ct = default)
-        => await ResampleAsync(source, physicalRegion, outputShape, BuildTransforms(source), null, interpolation, ct)
+        CancellationToken ct = default,
+        Func<CoordinateTransformation, int, double>? droppedAxisSlice = null)
+        => await ResampleAsync(source, physicalRegion, outputShape, BuildTransforms(source), null,
+            interpolation, ct, droppedAxisSlice)
             .ConfigureAwait(false);
 
     /// <summary>
@@ -41,6 +48,8 @@ public static class TransformResampler
     /// and vector fields below <paramref name="transformContainer"/>.
     /// Pass the group that owns the transformations (for a root multiscale
     /// image, this is normally <see cref="OmeZarrReader.RootGroup"/>).
+    /// Use <paramref name="droppedAxisSlice"/> for projectAxis input axes
+    /// that are omitted from the output grid.
     /// </summary>
     public static async Task<RegionResult> ResamplePhysicalRegionAsync(
         this ResolutionLevelNode source,
@@ -48,14 +57,16 @@ public static class TransformResampler
         PhysicalROI physicalRegion,
         long[] outputShape,
         ImageResamplingInterpolation interpolation = ImageResamplingInterpolation.Linear,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<CoordinateTransformation, int, double>? droppedAxisSlice = null)
     {
         ArgumentNullException.ThrowIfNull(transformContainer);
         var transforms = await ResolveMatricesAsync(transformContainer, BuildTransforms(source), source.Rank, ct)
             .ConfigureAwait(false);
         var vectorFields = await ResolveVectorFieldsAsync(transformContainer, transforms, source.Rank, ct)
             .ConfigureAwait(false);
-        return await ResampleAsync(source, physicalRegion, outputShape, transforms, vectorFields, interpolation, ct)
+        return await ResampleAsync(source, physicalRegion, outputShape, transforms, vectorFields,
+                interpolation, ct, droppedAxisSlice)
             .ConfigureAwait(false);
     }
 
@@ -66,13 +77,17 @@ public static class TransformResampler
         IReadOnlyList<CoordinateTransformation> transforms,
         IReadOnlyDictionary<CoordinateTransformation, VectorFieldTransformation>? vectorFields,
         ImageResamplingInterpolation interpolation,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<CoordinateTransformation, int, double>? droppedAxisSlice)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(physicalRegion);
         ArgumentNullException.ThrowIfNull(outputShape);
-        if (outputShape.Length != source.Rank || physicalRegion.Rank != source.Rank)
-            throw new ArgumentException("Physical region and output shape must match the source array rank.");
+        int physicalRank = source.Rank;
+        foreach (var transform in transforms)
+            physicalRank = OutputRank(transform, physicalRank);
+        if (outputShape.Length != physicalRank || physicalRegion.Rank != physicalRank)
+            throw new ArgumentException("Physical region and output shape must match the transformed coordinate rank.");
         if (outputShape.Any(length => length <= 0))
             throw new ArgumentOutOfRangeException(nameof(outputShape), "Every output dimension must be positive.");
         if (source.Rank >= sizeof(int) * 8 - 1)
@@ -86,33 +101,50 @@ public static class TransformResampler
         var elementCount = Product(outputShape);
         var outputBytes = checked((int)(elementCount * dataType.ElementSize));
         var output = new byte[outputBytes];
-        var sourceCoordinates = new double[checked((int)elementCount)][];
+        var outputAxes = physicalRank == source.Rank && !transforms.Any(ContainsProjectAxis)
+            ? source.EffectiveAxes
+            : source.Multiscale.CoordinateSystems.FirstOrDefault(system => system.Axes.Length == physicalRank)?.Axes
+                ?? Enumerable.Range(0, physicalRank)
+                    .Select(axis => new AxisMetadata { Name = $"axis{axis}" }).ToArray();
+        var sourceCoordinates = new double[]?[checked((int)elementCount)];
         for (var flat = 0; flat < sourceCoordinates.Length; flat++)
         {
             ct.ThrowIfCancellationRequested();
             var index = UnravelIndex(flat, outputShape);
             var physicalPoint = index.Select((value, axis) =>
                 physicalRegion.Origin[axis] + (value + 0.5) * physicalRegion.Size[axis] / outputShape[axis]).ToArray();
-            sourceCoordinates[flat] = await TransformInverseAsync(transforms, vectorFields, physicalPoint, ct)
-                .ConfigureAwait(false);
-            if (sourceCoordinates[flat].Length != source.Rank)
-                throw new NotSupportedException("Resampling requires a coordinate transformation with unchanged rank.");
+            try
+            {
+                sourceCoordinates[flat] = await TransformInverseAsync(transforms, vectorFields,
+                    physicalPoint, droppedAxisSlice, ct)
+                    .ConfigureAwait(false);
+            }
+            catch (OutsideProjectionPlaneException)
+            {
+                continue;
+            }
+            if (sourceCoordinates[flat]!.Length != source.Rank)
+                throw new InvalidOperationException("The inverse transformation did not produce the source rank.");
         }
 
-        var sourceRegion = SourceRegion(sourceCoordinates, source.Shape, interpolation);
+        var validCoordinates = sourceCoordinates.Where(point => point is not null).Select(point => point!).ToArray();
+        if (validCoordinates.Length == 0)
+            return new RegionResult(output, outputShape, source.DataType, outputAxes);
+        var sourceRegion = SourceRegion(validCoordinates, source.Shape, interpolation);
         if (sourceRegion is null)
-            return new RegionResult(output, outputShape, source.DataType, source.EffectiveAxes);
+            return new RegionResult(output, outputShape, source.DataType, outputAxes);
 
         var sourceData = await source.ReadPixelRegionAsync(sourceRegion, ct: ct).ConfigureAwait(false);
         var sourceValues = Decode(sourceData.Data, source.DataType);
         for (var flat = 0; flat < sourceCoordinates.Length; flat++)
         {
             ct.ThrowIfCancellationRequested();
+            if (sourceCoordinates[flat] is not { } coordinate) continue;
             var value = Sample(sourceValues, sourceData.Shape, sourceRegion.Start,
-                sourceCoordinates[flat], source.Shape, interpolation);
+                coordinate, source.Shape, interpolation);
             Encode(output, flat * dataType.ElementSize, source.DataType, value);
         }
-        return new RegionResult(output, outputShape, source.DataType, source.EffectiveAxes);
+        return new RegionResult(output, outputShape, source.DataType, outputAxes);
     }
 
     private static CoordinateTransformation[] BuildTransforms(ResolutionLevelNode source)
@@ -127,13 +159,60 @@ public static class TransformResampler
         CancellationToken ct)
     {
         var fields = new Dictionary<CoordinateTransformation, VectorFieldTransformation>();
+        int currentRank = rank;
         foreach (var transform in transforms)
-        {
-            if (transform.Type is not ("coordinates" or "displacements")) continue;
-            fields[transform] = await VectorFieldTransformResolver.ResolveAsync(container, transform, rank, rank, ct)
+            currentRank = await ResolveVectorFieldsAsync(container, transform, currentRank, fields, ct)
                 .ConfigureAwait(false);
-        }
         return fields;
+    }
+
+    private static async Task<int> ResolveVectorFieldsAsync(
+        ZarrGroup container,
+        CoordinateTransformation transform,
+        int inputRank,
+        Dictionary<CoordinateTransformation, VectorFieldTransformation> fields,
+        CancellationToken ct)
+    {
+        switch (transform.Type)
+        {
+            case "coordinates":
+            case "displacements":
+                fields[transform] = await VectorFieldTransformResolver.ResolveAsync(
+                    container, transform, inputRank, inputRank, ct).ConfigureAwait(false);
+                return inputRank;
+            case "sequence":
+                foreach (var child in transform.Transformations)
+                    inputRank = await ResolveVectorFieldsAsync(container, child, inputRank, fields, ct)
+                        .ConfigureAwait(false);
+                return inputRank;
+            case "byDimension":
+                foreach (var part in transform.ByDimensionTransformations)
+                {
+                    int childRank = await ResolveVectorFieldsAsync(container, part.Transformation,
+                        part.InputAxes.Length, fields, ct).ConfigureAwait(false);
+                    if (childRank != part.OutputAxes.Length)
+                        throw new InvalidOperationException("byDimension child transformation has an incompatible output rank.");
+                }
+                return transform.ByDimensionTransformations.SelectMany(part => part.OutputAxes).DefaultIfEmpty(-1).Max() + 1;
+            case "bijection":
+                int outputRank = transform.Forward is null ? inputRank
+                    : await ResolveVectorFieldsAsync(container, transform.Forward, inputRank, fields, ct)
+                        .ConfigureAwait(false);
+                if (transform.Inverse is not null)
+                {
+                    int inverseRank = await ResolveVectorFieldsAsync(container, transform.Inverse, outputRank, fields, ct)
+                        .ConfigureAwait(false);
+                    if (inverseRank != inputRank)
+                        throw new InvalidOperationException("bijection inverse has an incompatible output rank.");
+                }
+                return outputRank;
+            case "projectAxis":
+                return inputRank - (transform.DroppedInputs?.Length ?? 0) + (transform.CreatedOutputs?.Length ?? 0);
+            case "affine":
+                return transform.Affine?.Length ?? inputRank;
+            default:
+                return inputRank;
+        }
     }
 
     private static async Task<CoordinateTransformation[]> ResolveMatricesAsync(
@@ -143,8 +222,14 @@ public static class TransformResampler
         CancellationToken ct)
     {
         var resolved = new List<CoordinateTransformation>();
+        int currentRank = rank;
         foreach (var transform in transforms)
-            resolved.Add(await ResolveMatricesAsync(container, transform, rank, rank, ct).ConfigureAwait(false));
+        {
+            var child = await ResolveMatricesAsync(container, transform, currentRank,
+                OutputRank(transform, currentRank), ct).ConfigureAwait(false);
+            resolved.Add(child);
+            currentRank = OutputRank(child, currentRank);
+        }
         return resolved.ToArray();
     }
 
@@ -162,8 +247,14 @@ public static class TransformResampler
         if (transform.Type == "sequence")
         {
             var children = new List<CoordinateTransformation>();
+            int currentRank = inputRank;
             foreach (var child in transform.Transformations)
-                children.Add(await ResolveMatricesAsync(container, child, inputRank, outputRank, ct).ConfigureAwait(false));
+            {
+                var resolved = await ResolveMatricesAsync(container, child, currentRank,
+                    OutputRank(child, currentRank), ct).ConfigureAwait(false);
+                children.Add(resolved);
+                currentRank = OutputRank(resolved, currentRank);
+            }
             return Copy(transform, transformations: children.ToArray());
         }
 
@@ -209,6 +300,27 @@ public static class TransformResampler
             Forward = forward ?? source.Forward, Inverse = inverse ?? source.Inverse
         };
 
+    private static int OutputRank(CoordinateTransformation transform, int inputRank) => transform.Type switch
+    {
+        "projectAxis" => inputRank - (transform.DroppedInputs?.Length ?? 0) + (transform.CreatedOutputs?.Length ?? 0),
+        "affine" => transform.Affine?.Length ?? inputRank,
+        "sequence" => transform.Transformations.Aggregate(inputRank, (rank, child) => OutputRank(child, rank)),
+        "byDimension" => transform.ByDimensionTransformations
+            .SelectMany(part => part.OutputAxes).DefaultIfEmpty(-1).Max() + 1,
+        "bijection" when transform.Forward is not null => OutputRank(transform.Forward, inputRank),
+        _ => inputRank
+    };
+
+    private static bool ContainsProjectAxis(CoordinateTransformation transform) => transform.Type switch
+    {
+        "projectAxis" => true,
+        "sequence" => transform.Transformations.Any(ContainsProjectAxis),
+        "byDimension" => transform.ByDimensionTransformations.Any(part => ContainsProjectAxis(part.Transformation)),
+        "bijection" => (transform.Forward is not null && ContainsProjectAxis(transform.Forward)) ||
+            (transform.Inverse is not null && ContainsProjectAxis(transform.Inverse)),
+        _ => false
+    };
+
     private static PixelRegion? SourceRegion(
         IReadOnlyList<double[]> coordinates,
         IReadOnlyList<long> sourceShape,
@@ -241,21 +353,22 @@ public static class TransformResampler
         IReadOnlyList<long> sourceShape,
         ImageResamplingInterpolation interpolation)
     {
-        if (coordinate.Where((value, axis) => value < 0 || value > sourceShape[axis] - 1).Any())
+        if (coordinate.Where((value, axis) => value < -1e-9 || value > sourceShape[axis] - 1 + 1e-9).Any())
             return 0;
+        var samplePoint = coordinate.Select((value, axis) => Math.Clamp(value, 0, sourceShape[axis] - 1)).ToArray();
 
         if (interpolation == ImageResamplingInterpolation.Nearest)
         {
-            var index = coordinate.Select(value => (long)Math.Round(value, MidpointRounding.AwayFromZero)).ToArray();
+            var index = samplePoint.Select(value => (long)Math.Round(value, MidpointRounding.AwayFromZero)).ToArray();
             return values[FlatIndex(index.Zip(regionStart, (value, start) => value - start).ToArray(), regionShape)];
         }
 
         if (interpolation == ImageResamplingInterpolation.CubicBspline)
-            return SampleCubicBspline(values, regionShape, regionStart, coordinate, sourceShape);
+            return SampleCubicBspline(values, regionShape, regionStart, samplePoint, sourceShape);
 
-        var lower = coordinate.Select(value => (long)Math.Floor(value)).ToArray();
+        var lower = samplePoint.Select(value => (long)Math.Floor(value)).ToArray();
         var upper = lower.Select((value, axis) => Math.Min(value + 1, sourceShape[axis] - 1)).ToArray();
-        var fraction = coordinate.Select((value, axis) => value - lower[axis]).ToArray();
+        var fraction = samplePoint.Select((value, axis) => value - lower[axis]).ToArray();
         var result = 0.0;
         for (var corner = 0; corner < (1 << coordinate.Count); corner++)
         {
@@ -314,14 +427,107 @@ public static class TransformResampler
         IReadOnlyList<CoordinateTransformation> transforms,
         IReadOnlyDictionary<CoordinateTransformation, VectorFieldTransformation>? vectorFields,
         IReadOnlyList<double> point,
+        Func<CoordinateTransformation, int, double>? droppedAxisSlice,
         CancellationToken ct)
     {
         var current = point.ToArray();
         foreach (var transform in transforms.Reverse())
-            current = vectorFields is not null && vectorFields.TryGetValue(transform, out var field)
-                ? await field.InverseTransformAsync(current, ct: ct).ConfigureAwait(false)
-                : CoordinateTransformationEvaluator.TransformInverse(transform, current);
+            current = await TransformAsync(transform, vectorFields, current, inverse: true,
+                droppedAxisSlice, ct).ConfigureAwait(false);
         return current;
+    }
+
+    private static async Task<double[]> TransformAsync(
+        CoordinateTransformation transform,
+        IReadOnlyDictionary<CoordinateTransformation, VectorFieldTransformation>? vectorFields,
+        IReadOnlyList<double> point,
+        bool inverse,
+        Func<CoordinateTransformation, int, double>? droppedAxisSlice,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (transform.Type is "coordinates" or "displacements")
+        {
+            if (vectorFields is null || !vectorFields.TryGetValue(transform, out var field))
+                throw new NotSupportedException($"'{transform.Type}' requires a transform container.");
+            return inverse
+                ? await field.InverseTransformAsync(point, ct: ct).ConfigureAwait(false)
+                : await field.TransformAsync(point, ct).ConfigureAwait(false);
+        }
+        if (inverse && transform.Type == "projectAxis")
+        {
+            int[] created = transform.CreatedOutputs ?? [];
+            int[] dropped = transform.DroppedInputs ?? [];
+            if (created.Distinct().Count() != created.Length ||
+                created.Any(axis => axis < 0 || axis >= point.Count) ||
+                dropped.Distinct().Count() != dropped.Length ||
+                dropped.Any(axis => axis < 0 || axis >= point.Count - created.Length + dropped.Length))
+                throw new InvalidOperationException("projectAxis indices are invalid for this coordinate rank.");
+            if (created.Any(axis => Math.Abs(point[axis]) > 1e-9))
+                throw new OutsideProjectionPlaneException();
+            if (dropped.Length > 0 && droppedAxisSlice is null)
+                throw new NotSupportedException("Resampling a projectAxis transform with dropped inputs requires droppedAxisSlice.");
+            var retained = point.Where((_, axis) => !created.Contains(axis)).ToArray();
+            var restored = new double[retained.Length + dropped.Length];
+            int next = 0;
+            for (int axis = 0; axis < restored.Length; axis++)
+            {
+                if (dropped.Contains(axis))
+                {
+                    double slice = droppedAxisSlice!(transform, axis);
+                    if (!double.IsFinite(slice))
+                        throw new ArgumentOutOfRangeException(nameof(droppedAxisSlice), "Projection slice coordinates must be finite.");
+                    restored[axis] = slice;
+                }
+                else restored[axis] = retained[next++];
+            }
+            return restored;
+        }
+        if (transform.Type == "sequence")
+        {
+            if (transform.Transformations.Length == 0)
+                throw new InvalidOperationException("sequence requires transformations.");
+            var current = point.ToArray();
+            IEnumerable<CoordinateTransformation> children = inverse
+                ? transform.Transformations.Reverse() : transform.Transformations;
+            foreach (var child in children)
+                current = await TransformAsync(child, vectorFields, current, inverse,
+                    droppedAxisSlice, ct).ConfigureAwait(false);
+            return current;
+        }
+        if (transform.Type == "byDimension")
+        {
+            var parts = transform.ByDimensionTransformations;
+            if (parts.Length == 0) throw new InvalidOperationException("byDimension requires transformations.");
+            int outputRank = inverse
+                ? parts.SelectMany(part => part.InputAxes).DefaultIfEmpty(-1).Max() + 1
+                : parts.SelectMany(part => part.OutputAxes).DefaultIfEmpty(-1).Max() + 1;
+            var result = new double[outputRank];
+            foreach (var part in parts)
+            {
+                int[] sourceAxes = inverse ? part.OutputAxes : part.InputAxes;
+                int[] targetAxes = inverse ? part.InputAxes : part.OutputAxes;
+                var selected = sourceAxes.Select(axis => point[axis]).ToArray();
+                var mapped = await TransformAsync(part.Transformation, vectorFields, selected, inverse,
+                    droppedAxisSlice, ct)
+                    .ConfigureAwait(false);
+                if (mapped.Length != targetAxes.Length)
+                    throw new InvalidOperationException("byDimension child transformation has an incompatible output rank.");
+                for (int i = 0; i < mapped.Length; i++) result[targetAxes[i]] = mapped[i];
+            }
+            return result;
+        }
+        if (transform.Type == "bijection")
+        {
+            var selected = inverse ? transform.Inverse : transform.Forward;
+            if (selected is null)
+                throw new InvalidOperationException($"bijection is missing its {(inverse ? "inverse" : "forward")} transformation.");
+            return await TransformAsync(selected, vectorFields, point, inverse: false,
+                droppedAxisSlice, ct).ConfigureAwait(false);
+        }
+        return inverse
+            ? CoordinateTransformationEvaluator.TransformInverse(transform, point)
+            : CoordinateTransformationEvaluator.TransformForward(transform, point);
     }
 
     private static long[] UnravelIndex(int flat, IReadOnlyList<long> shape)

@@ -40,6 +40,12 @@ public sealed class ZarrArray
     private readonly byte[]? _fillElement;
     private readonly bool   _canStoreDecodedBytesWithoutTransform;
 
+    private sealed class ShardReadCache
+    {
+        public ConcurrentDictionary<string, Task<byte[]?>> Full { get; } = new(StringComparer.Ordinal);
+        public ConcurrentDictionary<string, Task<ZarrStoreSuffix?>> Index { get; } = new(StringComparer.Ordinal);
+    }
+
     public ZarrArrayMetadata Metadata { get; }
     internal int DecodedChunkByteCount => _fullChunkByteCount;
 
@@ -99,7 +105,7 @@ public sealed class ZarrArray
     /// <param name="regionEnd">Per-axis exclusive end indices.</param>
     /// <param name="maxParallelChunks">
     /// Maximum number of chunks to fetch/decode concurrently.
-    /// Defaults to <see cref="Environment.ProcessorCount"/>.
+    /// Defaults to <see cref="MaxParallelChunks"/>.
     /// HTTP callers may benefit from higher values (e.g. 16–32);
     /// local disk callers can leave the default or lower it.
     /// Pass 1 to disable parallelism.
@@ -125,7 +131,7 @@ public sealed class ZarrArray
         // chunks within the same shard don't trigger redundant store reads.
         // The cache is scoped to this single ReadRegionAsync call.
         var shardCache = Metadata.Sharding is not null
-            ? new ConcurrentDictionary<string, Task<byte[]?>>(StringComparer.Ordinal)
+            ? new ShardReadCache()
             : null;
 
         var options = new ParallelOptions
@@ -256,7 +262,7 @@ public sealed class ZarrArray
         ValidateChunkRef(chunk);
 
         var shardCache = Metadata.Sharding is not null
-            ? new ConcurrentDictionary<string, Task<byte[]?>>(StringComparer.Ordinal)
+            ? new ShardReadCache()
             : null;
 
         return await ReadChunkAsync(chunk.ChunkCoord, shardCache, ct).ConfigureAwait(false);
@@ -675,7 +681,7 @@ public sealed class ZarrArray
 
     private async Task<byte[]> ReadChunkAsync(
         long[] chunkCoord,
-        ConcurrentDictionary<string, Task<byte[]?>>? shardCache,
+        ShardReadCache? shardCache,
         CancellationToken ct)
     {
         // Sharded path — chunkCoord addresses an inner chunk, not a shard
@@ -712,7 +718,7 @@ public sealed class ZarrArray
         {
             decoded = await _pipeline.DecodeAsync(bytes, ct).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException)
         {
             throw new InvalidDataException($"Could not decode Zarr chunk '{key}'. {ex.Message}", ex);
         }
@@ -744,7 +750,7 @@ public sealed class ZarrArray
     /// </summary>
     private async Task<byte[]> ReadShardedChunkAsync(
         long[] chunkCoord,
-        ConcurrentDictionary<string, Task<byte[]?>> shardCache,
+        ShardReadCache shardCache,
         CancellationToken ct)
     {
         var sharding   = Metadata.Sharding!;
@@ -763,24 +769,36 @@ public sealed class ZarrArray
             innerChunkCoord[d] = globalInnerIndex % innersPerShard;
         }
 
-        // Fetch the shard file, using the cache to avoid redundant reads
         var shardKey   = BuildChunkKey(shardCoord);
-        var shardBytes = await shardCache.GetOrAdd(
-            shardKey,
-            key => _store.ReadAsync(key, ct)
-        ).ConfigureAwait(false);
-
-        if (shardBytes is null)
-            return BuildFillValueChunk();
-
-        // Extract the inner chunk from the shard
         byte[]? innerChunkBytes;
         try
         {
-            innerChunkBytes = await ShardReader.ReadInnerChunkAsync(
-                shardBytes, innerChunkCoord, sharding, ct).ConfigureAwait(false);
+            if (_store is IRangeReadableZarrStore rangeStore && sharding.IndexLocation == ShardIndexLocation.End)
+            {
+                // A shard's index is at the end. Fetch it once per region,
+                // then request only the inner chunk selected by that index.
+                var suffix = await shardCache.Index.GetOrAdd(shardKey,
+                    key => rangeStore.ReadSuffixAsync(key, sharding.IndexEncodedSize, CancellationToken.None))
+                    .WaitAsync(ct).ConfigureAwait(false);
+                if (suffix is null) return BuildFillValueChunk();
+                var range = await ShardReader.LocateInnerChunkAsync(suffix.Value.Bytes,
+                    suffix.Value.TotalLength, innerChunkCoord, sharding, ct).ConfigureAwait(false);
+                if (range is null) return BuildFillValueChunk();
+                byte[] encoded = await rangeStore.ReadRangeAsync(shardKey, range.Value.Offset, range.Value.Length, ct)
+                    .ConfigureAwait(false)
+                    ?? throw new IOException($"Zarr shard '{shardKey}' disappeared between range requests.");
+                innerChunkBytes = await sharding.InnerPipeline.DecodeAsync(encoded, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                var shardBytes = await shardCache.Full.GetOrAdd(shardKey,
+                    key => _store.ReadAsync(key, ct)).ConfigureAwait(false);
+                if (shardBytes is null) return BuildFillValueChunk();
+                innerChunkBytes = await ShardReader.ReadInnerChunkAsync(
+                    shardBytes, innerChunkCoord, sharding, ct).ConfigureAwait(false);
+            }
         }
-        catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException)
+        catch (Exception ex) when (ex is InvalidDataException or IOException or InvalidOperationException)
         {
             throw new InvalidDataException(
                 $"Could not decode Zarr inner chunk [{string.Join(", ", chunkCoord)}] in shard '{shardKey}'. {ex.Message}", ex);
