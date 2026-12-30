@@ -58,12 +58,14 @@ public sealed class ZarrJsonDocument
         AllowTrailingCommas         = true
     };
 
+    private static readonly ZarrJsonSerializerContext _jsonContext = new(_jsonOptions);
+
     public static ZarrJsonDocument Parse(string json)
-        => JsonSerializer.Deserialize<ZarrJsonDocument>(json, _jsonOptions)
+        => JsonSerializer.Deserialize(json, _jsonContext.ZarrJsonDocument)
            ?? throw new InvalidOperationException("Failed to deserialize zarr.json: null result.");
 
     public static ZarrJsonDocument Parse(byte[] utf8Json)
-        => JsonSerializer.Deserialize<ZarrJsonDocument>(utf8Json, _jsonOptions)
+        => JsonSerializer.Deserialize(utf8Json, _jsonContext.ZarrJsonDocument)
            ?? throw new InvalidOperationException("Failed to deserialize zarr.json: null result.");
 }
 
